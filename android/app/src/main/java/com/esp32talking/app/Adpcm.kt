@@ -7,6 +7,9 @@ package com.esp32talking.app
  * 帧头 4 字节:int16 预测样本 + uint8 步长索引 + uint8 保留,
  * 解码不依赖历史帧,丢一帧不影响后续音频。
  * 与 ESP32 固件使用同一套标准 IMA 表,跨端互通。
+ *
+ * 性能:编解码按字节成对处理两个半字节,消除逐样本的 i%2 / i/2 除法;
+ * 帧内状态是基本类型局部变量,整个循环无对象分配、无闭包、零 GC。
  */
 object Adpcm {
     const val FRAME_SAMPLES = 320
@@ -39,25 +42,48 @@ object Adpcm {
         out[1] = ((pred shr 8) and 0xFF).toByte()
         out[2] = idx.toByte()
         out[3] = 0
-        for (i in 0 until FRAME_SAMPLES) {
-            var diff = pcm[i] - pred
-            val sign = if (diff < 0) 8 else 0
+        var p = 4
+        var s = 0
+        val pairs = FRAME_SAMPLES / 2
+        for (k in 0 until pairs) {
+            // ---- 偶数样本 -> 高 4 位 ----
+            var diff = pcm[s++] - pred
+            val sign0 = if (diff < 0) 8 else 0
             if (diff < 0) diff = -diff
-            val step = STEP[idx].toInt()
+            val step0 = STEP[idx].toInt()
             var delta = 0
-            if (diff >= step) { delta = delta or 4; diff -= step }
-            if (diff >= (step shr 1)) { delta = delta or 2; diff -= step shr 1 }
-            if (diff >= (step shr 2)) delta = delta or 1
-            val nib = sign or delta
-            var diffq = step shr 3
-            if (delta and 4 != 0) diffq += step
-            if (delta and 2 != 0) diffq += step shr 1
-            if (delta and 1 != 0) diffq += step shr 2
-            pred += if (sign != 0) -diffq else diffq
+            if (diff >= step0) { delta = delta or 4; diff -= step0 }
+            if (diff >= (step0 shr 1)) { delta = delta or 2; diff -= step0 shr 1 }
+            if (diff >= (step0 shr 2)) delta = delta or 1
+            val nib = sign0 or delta
+            var diffq = step0 shr 3
+            if (delta and 4 != 0) diffq += step0
+            if (delta and 2 != 0) diffq += step0 shr 1
+            if (delta and 1 != 0) diffq += step0 shr 2
+            pred += if (sign0 != 0) -diffq else diffq
             pred = pred.coerceIn(-32768, 32767)
             idx = (idx + INDEX[nib].toInt()).coerceIn(0, 88)
-            if (i % 2 == 0) out[4 + i / 2] = (nib shl 4).toByte()
-            else out[4 + i / 2] = (out[4 + i / 2].toInt() or nib).toByte()
+            val hi = (nib shl 4)
+
+            // ---- 奇数样本 -> 低 4 位 ----
+            diff = pcm[s++] - pred
+            val sign1 = if (diff < 0) 8 else 0
+            if (diff < 0) diff = -diff
+            val step1 = STEP[idx].toInt()
+            delta = 0
+            if (diff >= step1) { delta = delta or 4; diff -= step1 }
+            if (diff >= (step1 shr 1)) { delta = delta or 2; diff -= step1 shr 1 }
+            if (diff >= (step1 shr 2)) delta = delta or 1
+            val nib1 = sign1 or delta
+            diffq = step1 shr 3
+            if (delta and 4 != 0) diffq += step1
+            if (delta and 2 != 0) diffq += step1 shr 1
+            if (delta and 1 != 0) diffq += step1 shr 2
+            pred += if (sign1 != 0) -diffq else diffq
+            pred = pred.coerceIn(-32768, 32767)
+            idx = (idx + INDEX[nib1].toInt()).coerceIn(0, 88)
+
+            out[p++] = (hi or nib1).toByte()
         }
         state[0] = pred
         state[1] = idx
@@ -69,18 +95,34 @@ object Adpcm {
         if (pred >= 32768) pred -= 65536
         var idx = data[2].toInt() and 0xFF
         if (idx > 88) idx = 88
-        for (i in 0 until FRAME_SAMPLES) {
-            val b = data[4 + i / 2].toInt() and 0xFF
-            val nib = if (i % 2 == 0) b shr 4 else b and 0x0F
-            val step = STEP[idx].toInt()
-            var diffq = step shr 3
-            if (nib and 4 != 0) diffq += step
-            if (nib and 2 != 0) diffq += step shr 1
-            if (nib and 1 != 0) diffq += step shr 2
+        var p = 4
+        var o = 0
+        val pairs = FRAME_SAMPLES / 2
+        for (k in 0 until pairs) {
+            val b = data[p++].toInt() and 0xFF
+            // ---- 高 4 位 = 偶数样本 ----
+            val nib = b shr 4
+            val step0 = STEP[idx].toInt()
+            var diffq = step0 shr 3
+            if (nib and 4 != 0) diffq += step0
+            if (nib and 2 != 0) diffq += step0 shr 1
+            if (nib and 1 != 0) diffq += step0 shr 2
             pred += if (nib and 8 != 0) -diffq else diffq
             pred = pred.coerceIn(-32768, 32767)
             idx = (idx + INDEX[nib].toInt()).coerceIn(0, 88)
-            out[i] = pred.toShort()
+            out[o++] = pred.toShort()
+
+            // ---- 低 4 位 = 奇数样本 ----
+            val nib1 = b and 0x0F
+            val step1 = STEP[idx].toInt()
+            diffq = step1 shr 3
+            if (nib1 and 4 != 0) diffq += step1
+            if (nib1 and 2 != 0) diffq += step1 shr 1
+            if (nib1 and 1 != 0) diffq += step1 shr 2
+            pred += if (nib1 and 8 != 0) -diffq else diffq
+            pred = pred.coerceIn(-32768, 32767)
+            idx = (idx + INDEX[nib1].toInt()).coerceIn(0, 88)
+            out[o++] = pred.toShort()
         }
     }
 }

@@ -34,28 +34,32 @@ struct Encoder {
         out[1] = (uint8_t)((pred >> 8) & 0xFF);
         out[2] = (uint8_t)idx;
         out[3] = 0;
-        for (int i = 0; i < (int)FRAME_SAMPLES; i++) {
-            int32_t diff = pcm[i] - pred;
-            int32_t sign = diff < 0 ? 8 : 0;
-            uint32_t mag = diff < 0 ? -(int32_t)diff : diff;
-            int32_t step = stepTab[idx];
-            uint8_t delta = 0;
-            if (mag >= (uint32_t)step) { delta |= 4; mag -= step; }
-            if (mag >= (uint32_t)(step >> 1)) { delta |= 2; mag -= step >> 1; }
-            if (mag >= (uint32_t)(step >> 2)) delta |= 1;
-            uint8_t nib = (uint8_t)(sign | delta);
-            int32_t diffq = step >> 3;
-            if (delta & 4) diffq += step;
-            if (delta & 2) diffq += step >> 1;
-            if (delta & 1) diffq += step >> 2;
-            pred += (sign ? -diffq : diffq);
-            if (pred > 32767) pred = 32767;
-            if (pred < -32768) pred = -32768;
-            idx += indexTab[nib];
-            if (idx < 0) idx = 0;
-            if (idx > 88) idx = 88;
-            if (i % 2 == 0) out[4 + i / 2] = (uint8_t)(nib << 4);
-            else out[4 + i / 2] |= nib;
+        // 按字节成对处理两个样本,消除逐样本的 i%2 / i/2 除法(Xtensa 无硬件除法)
+        for (int p = 0; p < (int)FRAME_SAMPLES / 2; p++) {
+            uint8_t hi = 0;
+            for (int half = 0; half < 2; half++) {
+                int32_t diff = pcm[p * 2 + half] - pred;
+                int32_t sign = diff < 0 ? 8 : 0;
+                uint32_t mag = diff < 0 ? -(int32_t)diff : diff;
+                int32_t step = stepTab[idx];
+                uint8_t delta = 0;
+                if (mag >= (uint32_t)step) { delta |= 4; mag -= step; }
+                if (mag >= (uint32_t)(step >> 1)) { delta |= 2; mag -= step >> 1; }
+                if (mag >= (uint32_t)(step >> 2)) delta |= 1;
+                uint8_t nib = (uint8_t)(sign | delta);
+                int32_t diffq = step >> 3;
+                if (delta & 4) diffq += step;
+                if (delta & 2) diffq += step >> 1;
+                if (delta & 1) diffq += step >> 2;
+                pred += (sign ? -diffq : diffq);
+                if (pred > 32767) pred = 32767;
+                if (pred < -32768) pred = -32768;
+                idx += indexTab[nib];
+                if (idx < 0) idx = 0;
+                if (idx > 88) idx = 88;
+                if (half == 0) hi = (uint8_t)(nib << 4);
+                else out[4 + p] = (uint8_t)(hi | nib);
+            }
         }
         return ENCODED_BYTES;
     }
@@ -67,25 +71,29 @@ struct Encoder {
 };
 
 // 解码 164 字节 -> 320 样本(状态取自帧头)
+// 按字节成对解出两个半字节,消除逐样本的取模/除法
 inline void decode(const uint8_t *in, int16_t *pcm) {
     int32_t pred = (int16_t)(in[0] | ((uint16_t)in[1] << 8));
     int32_t idx = in[2];
     if (idx > 88) idx = 88;
-    for (int i = 0; i < (int)FRAME_SAMPLES; i++) {
-        uint8_t b = in[4 + i / 2];
-        uint8_t nib = (i % 2 == 0) ? (b >> 4) : (b & 0x0F);
-        int32_t step = stepTab[idx];
-        int32_t diffq = step >> 3;
-        if (nib & 4) diffq += step;
-        if (nib & 2) diffq += step >> 1;
-        if (nib & 1) diffq += step >> 2;
-        pred += (nib & 8) ? -diffq : diffq;
-        if (pred > 32767) pred = 32767;
-        if (pred < -32768) pred = -32768;
-        idx += indexTab[nib];
-        if (idx < 0) idx = 0;
-        if (idx > 88) idx = 88;
-        pcm[i] = (int16_t)pred;
+    int o = 0;
+    for (int p = 0; p < (int)FRAME_SAMPLES / 2; p++) {
+        uint8_t b = in[4 + p];
+        for (int half = 0; half < 2; half++) {
+            uint8_t nib = (half == 0) ? (b >> 4) : (b & 0x0F);
+            int32_t step = stepTab[idx];
+            int32_t diffq = step >> 3;
+            if (nib & 4) diffq += step;
+            if (nib & 2) diffq += step >> 1;
+            if (nib & 1) diffq += step >> 2;
+            pred += (nib & 8) ? -diffq : diffq;
+            if (pred > 32767) pred = 32767;
+            if (pred < -32768) pred = -32768;
+            idx += indexTab[nib];
+            if (idx < 0) idx = 0;
+            if (idx > 88) idx = 88;
+            pcm[o++] = (int16_t)pred;
+        }
     }
 }
 #endif  // USE_ADPCM

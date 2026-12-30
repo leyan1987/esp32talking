@@ -207,12 +207,15 @@ static bool uiNeedRedraw = true;
 static bool pttTouchHeld = false;  // 触摸 PTT 区域是否正被按住
 
 // ---------- 播放环形缓冲(帧感知:2字节长度前缀 + 帧计数) ----------
-// 96KB @ADPCM(164B/帧) 约 600 帧 ≈ 12 秒,只作抖动吸收用;
-// 真正决定端到端延迟的是下面两个水位:攒够 PRE_FILL 才开始播,超过 MAX 就丢最旧帧。
-#define RING_SIZE (96 * 1024)
+// 水位上限 PLAY_MAX_QUEUE_FRAMES=25 帧:最坏裸 PCM 为 25*(2+640)=16050B,
+// 32KB 足够;原先 96KB 属于过度配置,缩容后少占 64KB PSRAM,
+// 且缓冲更贴合 CPU 缓存,减少 PSRAM 访问抖动。
+// 容量取 2 的幂,用位掩码替代 % RING_SIZE,并分段 memcpy 替代逐字节拷贝
+// (PSRAM 逐字节读写比内部 RAM 慢得多,这段原是下行热路径的主要开销)。
+#define RING_SIZE (32 * 1024)
+#define RING_MASK (RING_SIZE - 1)
 #define PLAY_PRE_FILL_FRAMES  3    // 预填充 3 帧(60ms)再开播,消除网络抖动造成的断续
 #define PLAY_MAX_QUEUE_FRAMES 25   // 缓冲 >25 帧(500ms)判为下游卡顿:丢最旧帧压住延迟
-// 缓冲放 PSRAM:8MB OPI 富余,省出 96KB 宝贵的内部 RAM(DMA 不经过此缓冲,无性能影响)
 static uint8_t *ringBuf = nullptr;
 
 static void ringAlloc() {
@@ -228,21 +231,39 @@ static size_t ringFrames = 0;        // 缓冲内完整帧数(用于水位判断
 static bool   playStarted = false;   // 预填充完成后才置位,避免刚收到 1 帧就开始播
 static uint32_t droppedFrames = 0;
 
-static size_t ringUsed() {
-    return (ringHead + RING_SIZE - ringTail) % RING_SIZE;
+static inline size_t ringUsed() {
+    return (ringHead - ringTail) & RING_MASK;
+}
+
+static inline size_t ringFrameLenAt(size_t pos) {
+    return ringBuf[pos] | ((size_t)ringBuf[(pos + 1) & RING_MASK] << 8);
+}
+
+static void ringWrite(size_t pos, const uint8_t *src, size_t len) {
+    size_t first = RING_SIZE - pos;
+    if (first > len) first = len;
+    memcpy(ringBuf + pos, src, first);
+    if (len > first) memcpy(ringBuf, src + first, len - first);
+}
+
+static void ringRead(size_t pos, uint8_t *dst, size_t len) {
+    size_t first = RING_SIZE - pos;
+    if (first > len) first = len;
+    memcpy(dst, ringBuf + pos, first);
+    if (len > first) memcpy(dst + first, ringBuf, len - first);
 }
 
 // 丢弃最旧一帧(用于水位过高时压延迟)
 static void ringDropOldest() {
     size_t used = ringUsed();
     if (used < 2 || ringFrames == 0) return;
-    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    size_t len = ringFrameLenAt(ringTail);
     if (2 + len > used) {  // 头残缺,直接清空避免死循环
         ringTail = ringHead;
         ringFrames = 0;
         return;
     }
-    ringTail = (ringTail + 2 + len) % RING_SIZE;
+    ringTail = (ringTail + 2 + len) & RING_MASK;
     ringFrames--;
     droppedFrames++;
 }
@@ -253,14 +274,11 @@ static void ringPush(const uint8_t *data, size_t len) {
         droppedFrames++;
         return;
     }
-    ringBuf[ringHead] = (uint8_t)(len & 0xFF);
-    ringHead = (ringHead + 1) % RING_SIZE;
-    ringBuf[ringHead] = (uint8_t)((len >> 8) & 0xFF);
-    ringHead = (ringHead + 1) % RING_SIZE;
-    for (size_t i = 0; i < len; i++) {
-        ringBuf[ringHead] = data[i];
-        ringHead = (ringHead + 1) % RING_SIZE;
-    }
+    uint8_t hdr[2] = { (uint8_t)(len & 0xFF), (uint8_t)((len >> 8) & 0xFF) };
+    ringWrite(ringHead, hdr, 2);
+    ringHead = (ringHead + 2) & RING_MASK;
+    ringWrite(ringHead, data, len);
+    ringHead = (ringHead + len) & RING_MASK;
     ringFrames++;
     // 水位过高:说明播放跟不上(下游卡顿/CPU 被占),丢最旧帧把延迟压回去。
     // 不这么做会出现"越说越延迟",最后累积到十几秒。
@@ -276,18 +294,16 @@ static size_t ringPop(uint8_t *out, size_t cap) {
     }
     size_t used = ringUsed();
     if (used < 2) return 0;
-    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    size_t len = ringFrameLenAt(ringTail);
     if (len > cap || 2 + len > used) return 0;
     // 预填充:缓冲里攒够 PLAY_PRE_FILL_FRAMES 帧再开播,吸收网络抖动
     if (!playStarted) {
         if (ringFrames < PLAY_PRE_FILL_FRAMES) return 0;
         playStarted = true;
     }
-    ringTail = (ringTail + 2) % RING_SIZE;
-    for (size_t i = 0; i < len; i++) {
-        out[i] = ringBuf[ringTail];
-        ringTail = (ringTail + 1) % RING_SIZE;
-    }
+    ringTail = (ringTail + 2) & RING_MASK;
+    ringRead(ringTail, out, len);
+    ringTail = (ringTail + len) & RING_MASK;
     ringFrames--;
     return len;
 }
@@ -309,7 +325,6 @@ static void ringClear() {
 // 正好吃掉用户按下 PTT 后的开头几个字,并伴随切换爆音。
 // 现在开机装一次全双工驱动,收发并行:说话时照样能收到对端音频(不再屏蔽),
 // 按 PTT 即刻出声,没有驱动装卸延迟。
-static int16_t playPcm[adpcm::SAMPLES_PER_FRAME];
 static int16_t playStereo[adpcm::SAMPLES_PER_FRAME * 2];
 static uint8_t playBuf[adpcm::PCM_FRAME_BYTES];
 // ES8311 采集槽位:0=左 1=右,-1=尚未探测。
@@ -392,17 +407,19 @@ static void codecDacMute(bool m) {
 static void speakerFeed() {
     size_t n = ringPop(playBuf, sizeof(playBuf));
     if (n == 0) return;
-    if (n == adpcm::ADPCM_FRAME_BYTES) {
-        adpcm::decode(playBuf, playPcm);
-        memcpy(playBuf, playPcm, adpcm::PCM_FRAME_BYTES);
-    } else if (n != adpcm::PCM_FRAME_BYTES) {
-        return;
-    }
-    // 立体声槽位:单声道样本复制到左右两槽,规避声道映射不确定性
     size_t frames = adpcm::SAMPLES_PER_FRAME;
-    for (size_t i = frames; i > 0; i--) {
-        playStereo[(i - 1) * 2] = playPcm[i - 1];
-        playStereo[(i - 1) * 2 + 1] = playPcm[i - 1];
+    if (n == adpcm::ADPCM_FRAME_BYTES) {
+        // ADPCM 直接解码进立体声交错缓冲:省掉 playPcm 中转数组与 320 次双槽复制
+        adpcm::decodeStereo(playBuf, playStereo);
+    } else if (n == adpcm::PCM_FRAME_BYTES) {
+        // 裸 PCM(兼容旧客户端):单声道样本复制到左右两槽,规避声道映射不确定性
+        for (size_t i = 0; i < frames; i++) {
+            int16_t v = (int16_t)(playBuf[2 * i] | ((uint16_t)playBuf[2 * i + 1] << 8));
+            playStereo[2 * i] = v;
+            playStereo[2 * i + 1] = v;
+        }
+    } else {
+        return;  // 未知帧长,丢弃
     }
     size_t written = 0;
     i2s_write(I2S_NUM_0, playStereo, frames * 2 * sizeof(int16_t), &written, portMAX_DELAY);
@@ -517,12 +534,16 @@ static void setMsg(const String &m) {
 // 为什么不复用 uiRender():整屏重绘 240x320 @SPI40MHz 要 15~25ms,
 // 而音频帧周期只有 20ms —— 电平如果每 100ms 触发一次整屏刷新,
 // 说话时会周期性打乱采集/播放节拍(听感是"卡一下")。
-// 这里只碰状态栏那几行像素,代价在 1ms 以内。
+// 这里只碰状态栏那几行像素,代价在 1ms 以内;空闲期电平恒为 0 时直接跳过 SPI 传输。
+static int lastLevelBarW = -1;
+
 static void uiRenderLevel() {
     // 4px 电平条(自己说话时显示采集电平)
     int barW = (int)(micLevel * 240 / 100);
     if (barW < 0) barW = 0;
     if (barW > 240) barW = 240;
+    if (barW == lastLevelBarW) return;
+    lastLevelBarW = barW;
     lcd.fillRect(0, STATUS_H - 4, 240, 4, UI_RGB(12, 24, 40));
     if (barW > 0) {
         // 电平越高越偏黄/红,方便一眼看出"是不是快爆了"
@@ -609,7 +630,9 @@ static void uiRender() {
     // 状态栏底部 4px 电平条:讲话时显示采集电平。
     // 单独做成一个只画这 4px 的轻量函数(uiRenderLevel),因为电平每秒变 5~10 次,
     // 走整屏重绘(15~25ms)会把 20ms 的音频节拍直接打乱。
+    // 整屏重绘会把电平条擦成背景色,同步失效缓存,避免下一次 uiRenderLevel 误跳过。
     lcd.fillRect(0, STATUS_H - 4, 240, 4, UI_RGB(12, 24, 40));
+    lastLevelBarW = 0;
     // 右上角"对端讲话"标记
     uiRenderFloorTag();
 

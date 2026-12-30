@@ -1,5 +1,51 @@
 # 改动明细 / Changelog
 
+## v0.1.3-framework (2026-12-30) 框架级性能与资源利用率优化
+
+不新增功能、不改协议、不改音质参数，只针对三端主循环与数据通路的 CPU、内存、GC、SPI/PSRAM I/O 浪费做重构。
+所有改动都有离线等价性验证，协议与帧格式完全不变。
+
+### 一、两端固件环形缓冲：缩容 + 位掩码 + 分段 memcpy
+
+| 项 | 改前 | 改后 | 收益 |
+|---|---|---|---|
+| 经典 ESP32 缓冲 | 64KB 内部 DRAM | **32KB** 内部 DRAM | 直接省 32KB 紧张 DRAM |
+| S3 缓冲 | 96KB PSRAM | **32KB** PSRAM | 省 64KB PSRAM，缓冲更贴合缓存 |
+| 索引回绕 | 每字节 `% RING_SIZE` | `& RING_MASK`（2 的幂） | Xtensa 无硬件除法，消除下行热路径逐字节取模 |
+| 数据拷贝 | 逐字节循环 | 最多两段 `memcpy` | S3 从 PSRAM 逐字节读改为块拷贝 |
+
+- 容量依据：水位上限 25 帧，最坏裸 PCM 为 `25 × (2 + 640) = 16050B < 32768B`，ADPCM 仅 `25 × 166 = 4150B`
+- 长度前缀跨尾端回绕用 `ringFrameLenAt()` 单独处理，避免 2 字节头被拆开时读错
+- 改动文件：`firmware/src/main.cpp`、`firmware-s3/src/main.cpp`
+
+### 二、三端 ADPCM 编解码：成对半字节展开，消除逐样本除法
+
+- 编解码从 `for (i = 0..320)` + `i % 2` / `i / 2` 改为按字节成对处理两个半字节，每个输出字节只写一次
+- **S3 播放路径直接解码到立体声交错缓冲**：新增 `adpcm::decodeStride<STRIDE>()`（单份算法，`STRIDE=1` 单声道、`STRIDE=2` 立体声），`speakerFeed()` 调 `decodeStereo()` 直接写 `playStereo[2i]/[2i+1]`，删除 `playPcm` 中间数组与 320 次倒序双槽复制
+- **经典版播放路径**：`adpcm::decode()` 后直接 `i2s_write(playPcm)`，去掉一次 640B `memcpy`
+- 改动文件：`firmware/src/adpcm.h`、`firmware-s3/src/adpcm.h`、`firmware-s3/src/main.cpp`、`firmware/src/main.cpp`、`android/.../Adpcm.kt`
+- Android 版全程基本类型局部变量，无对象分配、无闭包、零 GC
+
+### 三、S3 空闲绘制与安卓播放线程 / 音效
+
+- S3 `uiRenderLevel()` 增加 `lastLevelBarW` 缓存：空闲时电平恒为 0，不再每 100ms 向 SPI 发一次 240×4px 清空；整屏 `uiRender()` 擦除电平条时同步失效缓存
+- 安卓 `startPlayer()` 空队列由 `Thread.sleep(5)`（空闲 200 次/秒空转唤醒）改为 `playLock.wait(20)` + `enqueuePlay()` 的 `notifyAll()` 事件驱动，20ms 超时兜底防漏通知
+- 安卓不再创建随后立刻 `setEnabled(false)` 的 `AutomaticGainControl` / `AcousticEchoCanceler` 两个 native effect 对象，仅保留真正启用的 `NoiseSuppressor`
+
+### 四、评估后刻意未改的项（收益低于风险）
+
+- **服务端 group→conn 索引**：每 20ms 遍历 `conns.values()` 在常见几十个连接规模下仅数微秒，而索引需在断线/切群/踢人/删群等多处同步维护，一致性风险高于收益，维持现状
+- **服务端文本命令 SQLite 写线程化**：WAL 下提交中位数已 0.01ms，且 `sqlite3` 连接共享跨线程需额外串行化，收益有限，维持现状
+- **S3 未连服务器时跳过采集**：保留电平反馈，不改行为
+
+### 五、验证
+
+- 新增 `tools/check_framework.py`（6 项）：成对编解码与 `adpcm_reference.py` 逐位一致（104 帧含极端幅度）、`decodeStride<2>` 立体声一致、环形缓冲 3000 次随机 push/pop 与理想 FIFO 顺序一致、跨尾端回绕正确
+- `tools/check_consistency.py` 23 项、`tools/check_gain.py`、`server/test_server.py` 20 项全通过
+- 安卓 `assembleDebug` 编译通过，6 个改动源文件括号平衡校验通过
+
+---
+
 ## v0.1.3 (2026-12-30) 产品化改造（音质、稳定性、UI、保活）
 
 安卓客户端版本升至 `0.1.3` (versionCode 4)。

@@ -34,28 +34,32 @@ struct Encoder {
         out[1] = (uint8_t)((pred >> 8) & 0xFF);
         out[2] = (uint8_t)idx;
         out[3] = 0;
-        for (int i = 0; i < (int)SAMPLES_PER_FRAME; i++) {
-            int32_t diff = pcm[i] - pred;
-            int32_t sign = diff < 0 ? 8 : 0;
-            uint32_t mag = diff < 0 ? -(int32_t)diff : diff;
-            int32_t step = stepTab[idx];
-            uint8_t delta = 0;
-            if (mag >= (uint32_t)step) { delta |= 4; mag -= step; }
-            if (mag >= (uint32_t)(step >> 1)) { delta |= 2; mag -= step >> 1; }
-            if (mag >= (uint32_t)(step >> 2)) delta |= 1;
-            uint8_t nib = (uint8_t)(sign | delta);
-            int32_t diffq = step >> 3;
-            if (delta & 4) diffq += step;
-            if (delta & 2) diffq += step >> 1;
-            if (delta & 1) diffq += step >> 2;
-            pred += (sign ? -diffq : diffq);
-            if (pred > 32767) pred = 32767;
-            if (pred < -32768) pred = -32768;
-            idx += indexTab[nib];
-            if (idx < 0) idx = 0;
-            if (idx > 88) idx = 88;
-            if (i % 2 == 0) out[4 + i / 2] = (uint8_t)(nib << 4);
-            else out[4 + i / 2] |= nib;
+        // 按字节成对处理两个样本,消除逐样本的 i%2 / i/2 除法(Xtensa 无硬件除法)
+        for (int p = 0; p < (int)SAMPLES_PER_FRAME / 2; p++) {
+            uint8_t hi = 0;
+            for (int half = 0; half < 2; half++) {
+                int32_t diff = pcm[p * 2 + half] - pred;
+                int32_t sign = diff < 0 ? 8 : 0;
+                uint32_t mag = diff < 0 ? -(int32_t)diff : diff;
+                int32_t step = stepTab[idx];
+                uint8_t delta = 0;
+                if (mag >= (uint32_t)step) { delta |= 4; mag -= step; }
+                if (mag >= (uint32_t)(step >> 1)) { delta |= 2; mag -= step >> 1; }
+                if (mag >= (uint32_t)(step >> 2)) delta |= 1;
+                uint8_t nib = (uint8_t)(sign | delta);
+                int32_t diffq = step >> 3;
+                if (delta & 4) diffq += step;
+                if (delta & 2) diffq += step >> 1;
+                if (delta & 1) diffq += step >> 2;
+                pred += (sign ? -diffq : diffq);
+                if (pred > 32767) pred = 32767;
+                if (pred < -32768) pred = -32768;
+                idx += indexTab[nib];
+                if (idx < 0) idx = 0;
+                if (idx > 88) idx = 88;
+                if (half == 0) hi = (uint8_t)(nib << 4);
+                else out[4 + p] = (uint8_t)(hi | nib);
+            }
         }
         return ADPCM_FRAME_BYTES;
     }
@@ -66,27 +70,45 @@ struct Encoder {
     }
 };
 
-// 解码(状态取自帧头,无跨帧依赖)
-inline void decode(const uint8_t *in, int16_t *pcm) {
+// 解码到步长为 STRIDE 的交错缓冲:
+//   STRIDE=1 -> 单声道 PCM(320 样本)
+//   STRIDE=2 -> 立体声交错(每样本写左右两槽,省去解码后的二次拷贝)
+// 算法只有一份,保证与经典版/Android 逐位一致。
+template <int STRIDE>
+inline void decodeStride(const uint8_t *in, int16_t *out) {
     int32_t pred = (int16_t)(in[0] | ((uint16_t)in[1] << 8));
     int32_t idx = in[2];
     if (idx > 88) idx = 88;
-    for (int i = 0; i < (int)SAMPLES_PER_FRAME; i++) {
-        uint8_t b = in[4 + i / 2];
-        uint8_t nib = (i % 2 == 0) ? (b >> 4) : (b & 0x0F);
-        int32_t step = stepTab[idx];
-        int32_t diffq = step >> 3;
-        if (nib & 4) diffq += step;
-        if (nib & 2) diffq += step >> 1;
-        if (nib & 1) diffq += step >> 2;
-        pred += (nib & 8) ? -diffq : diffq;
-        if (pred > 32767) pred = 32767;
-        if (pred < -32768) pred = -32768;
-        idx += indexTab[nib];
-        if (idx < 0) idx = 0;
-        if (idx > 88) idx = 88;
-        pcm[i] = (int16_t)pred;
+    int o = 0;
+    for (int p = 0; p < (int)SAMPLES_PER_FRAME / 2; p++) {
+        uint8_t b = in[4 + p];
+        for (int half = 0; half < 2; half++) {
+            uint8_t nib = (half == 0) ? (b >> 4) : (b & 0x0F);
+            int32_t step = stepTab[idx];
+            int32_t diffq = step >> 3;
+            if (nib & 4) diffq += step;
+            if (nib & 2) diffq += step >> 1;
+            if (nib & 1) diffq += step >> 2;
+            pred += (nib & 8) ? -diffq : diffq;
+            if (pred > 32767) pred = 32767;
+            if (pred < -32768) pred = -32768;
+            idx += indexTab[nib];
+            if (idx < 0) idx = 0;
+            if (idx > 88) idx = 88;
+            int16_t v = (int16_t)pred;
+            out[o] = v;
+            if (STRIDE > 1) out[o + 1] = v;
+            o += STRIDE;
+        }
     }
+}
+
+inline void decode(const uint8_t *in, int16_t *pcm) {
+    decodeStride<1>(in, pcm);
+}
+
+inline void decodeStereo(const uint8_t *in, int16_t *stereo) {
+    decodeStride<2>(in, stereo);
 }
 
 }  // namespace adpcm

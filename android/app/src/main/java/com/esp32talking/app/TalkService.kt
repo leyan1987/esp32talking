@@ -14,8 +14,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -196,10 +194,10 @@ class TalkService : Service() {
     private var recordThread: Thread? = null
     private val encState = IntArray(2)             // ADPCM 跨帧状态
 
-    // 音效对象必须持有引用,否则被 GC 回收后设置会失效
+    // 音效对象必须持有引用,否则被 GC 回收后设置会失效。
+    // 只创建真正启用的 NoiseSuppressor:AGC/AEC 此前创建后立刻 setEnabled(false),
+    // 白占两个 native effect 对象和音频链挂载,直接不创建。
     private var noiseSuppressor: NoiseSuppressor? = null
-    private var agcEffect: AutomaticGainControl? = null
-    private var aecEffect: AcousticEchoCanceler? = null
 
     // ---- 话权(M3):按键先申请,授权后才开始采集 ----
     @Volatile private var pendingTalk = false
@@ -756,26 +754,12 @@ class TalkService : Service() {
             AudioFormat.ENCODING_PCM_16BIT,
             maxOf(minBuf, FRAME_BYTES * 4)
         )
-        // 音效:噪声抑制开启(去稳态底噪);AGC/回声消除保持关闭——
-        // 半双工不需要回声消除,AGC 会把说得久的句子自动压小(实测问题)。
-        // 音效对象存到字段防止被 GC 回收导致设置失效。
+        // 音效:仅启用噪声抑制(去稳态底噪);AGC/回声消除保持关闭——
+        // 半双工不需要回声消除,AGC 会把说得久的句子自动压小(实测问题),
+        // 因此不再创建这两个禁用状态的 native effect 对象。
         noiseSuppressor = try {
             if (NoiseSuppressor.isAvailable())
                 NoiseSuppressor.create(rec.audioSessionId).apply { setEnabled(true) }
-            else null
-        } catch (_: Exception) {
-            null
-        }
-        agcEffect = try {
-            if (AutomaticGainControl.isAvailable())
-                AutomaticGainControl.create(rec.audioSessionId).apply { setEnabled(false) }
-            else null
-        } catch (_: Exception) {
-            null
-        }
-        aecEffect = try {
-            if (AcousticEchoCanceler.isAvailable())
-                AcousticEchoCanceler.create(rec.audioSessionId).apply { setEnabled(false) }
             else null
         } catch (_: Exception) {
             null
@@ -848,11 +832,7 @@ class TalkService : Service() {
         recordThread = null
         record = null
         try { noiseSuppressor?.release() } catch (_: Exception) {}
-        try { agcEffect?.release() } catch (_: Exception) {}
-        try { aecEffect?.release() } catch (_: Exception) {}
         noiseSuppressor = null
-        agcEffect = null
-        aecEffect = null
     }
 
     private fun stopTalkingInternal() {
@@ -992,9 +972,13 @@ class TalkService : Service() {
                     else playQueue.removeFirst()
                 }
                 if (chunk == null) {
-                    // 队列被清空说明刚结束一轮播放,下次重新预填充
-                    synchronized(playLock) { if (playQueue.isEmpty()) playStarted = false }
-                    Thread.sleep(5)
+                    // 队列被清空说明刚结束一轮播放,下次重新预填充。
+                    // 事件驱动等待替代 Thread.sleep(5):空闲时不再每秒空转唤醒 200 次,
+                    // 由 enqueuePlay() 的 notifyAll() 立即唤醒,20ms 超时兜底防漏通知。
+                    synchronized(playLock) {
+                        if (playQueue.isEmpty()) playStarted = false
+                        playLock.wait(20)
+                    }
                     continue
                 }
                 val pcm: ByteArray? = when (chunk.size) {
@@ -1030,6 +1014,7 @@ class TalkService : Service() {
                 framesDropped += 1
             }
             playQueue.addLast(data)
+            playLock.notifyAll()
         }
     }
 

@@ -33,13 +33,16 @@ static uint32_t pttRequestAt = 0;
 #define PTT_REQUEST_TIMEOUT_MS 2500
 
 // ---------- 播放环形缓冲 ----------
-// 裸 PCM 32KB/s 下 64KB ≈ 2 秒;ADPCM(8KB/s)下等效约 8 秒。
-// 96KB 会使经典 ESP32 的 DRAM 溢出,故保持 64KB。
-#define RING_SIZE (64 * 1024)
+// 帧感知:每帧前 2 字节小端长度前缀 + 帧计数,支持 PCM(640)/ADPCM(164) 混存。
+// 水位上限 25 帧:最坏情况裸 PCM 为 25*(2+640)=16050B,32KB 足够;
+// 相比原先 64KB 直接省出 32KB 经典 ESP32 紧张的内部 DRAM。
+// 容量取 2 的幂,索引用 & RING_MASK 替代 % RING_SIZE
+// (Xtensa 无硬件除法,原先每字节一次取模在 50 帧/秒下是纯浪费)。
+#define RING_SIZE (32 * 1024)
+#define RING_MASK (RING_SIZE - 1)
 #define PLAY_PRE_FILL_FRAMES  3    // 攒够 3 帧(60ms)再开播,吸收网络抖动
 #define PLAY_MAX_QUEUE_FRAMES 25   // 超过 25 帧(500ms)丢最旧帧,防止延迟越积越大
 
-// 帧感知环形缓冲:每帧前有 2 字节小端长度前缀,支持 PCM(640)/ADPCM(164) 混存
 static uint8_t ringBuf[RING_SIZE];
 static size_t ringHead = 0;  // 写入位置
 static size_t ringTail = 0;  // 读出位置
@@ -47,21 +50,41 @@ static size_t ringFrames = 0;      // 完整帧数
 static bool   playStarted = false; // 预填充完成标志
 static uint32_t droppedFrames = 0;
 
-static size_t ringUsed() {
-    return (ringHead + RING_SIZE - ringTail) % RING_SIZE;
+static inline size_t ringUsed() {
+    return (ringHead - ringTail) & RING_MASK;
+}
+
+// 长度前缀可能恰好跨越环形尾端,单独按字节读
+static inline size_t ringFrameLenAt(size_t pos) {
+    return ringBuf[pos] | ((size_t)ringBuf[(pos + 1) & RING_MASK] << 8);
+}
+
+// 环形缓冲分段拷贝:最多两段连续区间,用 memcpy 替代逐字节取模循环
+static void ringWrite(size_t pos, const uint8_t *src, size_t len) {
+    size_t first = RING_SIZE - pos;
+    if (first > len) first = len;
+    memcpy(ringBuf + pos, src, first);
+    if (len > first) memcpy(ringBuf, src + first, len - first);
+}
+
+static void ringRead(size_t pos, uint8_t *dst, size_t len) {
+    size_t first = RING_SIZE - pos;
+    if (first > len) first = len;
+    memcpy(dst, ringBuf + pos, first);
+    if (len > first) memcpy(dst + first, ringBuf, len - first);
 }
 
 // 丢弃最旧一帧(压延迟用)
 static void ringDropOldest() {
     size_t used = ringUsed();
     if (used < 2 || ringFrames == 0) return;
-    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    size_t len = ringFrameLenAt(ringTail);
     if (2 + len > used) {  // 头残缺,清空避免死循环
         ringTail = ringHead;
         ringFrames = 0;
         return;
     }
-    ringTail = (ringTail + 2 + len) % RING_SIZE;
+    ringTail = (ringTail + 2 + len) & RING_MASK;
     ringFrames--;
     droppedFrames++;
 }
@@ -72,14 +95,11 @@ static void ringPush(const uint8_t *data, size_t len) {
         droppedFrames++;
         return;
     }
-    ringBuf[ringHead] = (uint8_t)(len & 0xFF);
-    ringHead = (ringHead + 1) % RING_SIZE;
-    ringBuf[ringHead] = (uint8_t)((len >> 8) & 0xFF);
-    ringHead = (ringHead + 1) % RING_SIZE;
-    for (size_t i = 0; i < len; i++) {
-        ringBuf[ringHead] = data[i];
-        ringHead = (ringHead + 1) % RING_SIZE;
-    }
+    uint8_t hdr[2] = { (uint8_t)(len & 0xFF), (uint8_t)((len >> 8) & 0xFF) };
+    ringWrite(ringHead, hdr, 2);
+    ringHead = (ringHead + 2) & RING_MASK;
+    ringWrite(ringHead, data, len);
+    ringHead = (ringHead + len) & RING_MASK;
     ringFrames++;
     while (ringFrames > PLAY_MAX_QUEUE_FRAMES) ringDropOldest();
 }
@@ -92,17 +112,15 @@ static size_t ringPop(uint8_t *out, size_t cap) {
     }
     size_t used = ringUsed();
     if (used < 2) return 0;
-    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    size_t len = ringFrameLenAt(ringTail);
     if (len > cap || 2 + len > used) return 0;
     if (!playStarted) {
         if (ringFrames < PLAY_PRE_FILL_FRAMES) return 0;
         playStarted = true;
     }
-    ringTail = (ringTail + 2) % RING_SIZE;
-    for (size_t i = 0; i < len; i++) {
-        out[i] = ringBuf[ringTail];
-        ringTail = (ringTail + 1) % RING_SIZE;
-    }
+    ringTail = (ringTail + 2) & RING_MASK;
+    ringRead(ringTail, out, len);
+    ringTail = (ringTail + len) & RING_MASK;
     ringFrames--;
     return len;
 }
@@ -216,16 +234,15 @@ static size_t micReadFrame() {
 static void speakerFeed() {
     size_t n = ringPop(playBuf, sizeof(playBuf));
     if (n == 0) return;
-    if (n == adpcm::ENCODED_BYTES) {
-        // ADPCM 帧 -> 解码为 PCM
-        adpcm::decode(playBuf, playPcm);
-        memcpy(playBuf, playPcm, FRAME_BYTES);
-    } else if (n != FRAME_BYTES) {
-        return;  // 未知帧长,丢弃
-    }
-    // n == FRAME_BYTES:裸 PCM(兼容旧客户端),直接写
     size_t written = 0;
-    i2s_write(I2S_NUM_1, playBuf, FRAME_BYTES, &written, portMAX_DELAY);
+    if (n == adpcm::ENCODED_BYTES) {
+        // ADPCM 帧 -> 直接解码到 playPcm 送 I2S,省掉一次 640B memcpy
+        adpcm::decode(playBuf, playPcm);
+        i2s_write(I2S_NUM_1, playPcm, FRAME_BYTES, &written, portMAX_DELAY);
+    } else if (n == FRAME_BYTES) {
+        // 裸 PCM(兼容旧客户端)
+        i2s_write(I2S_NUM_1, playBuf, FRAME_BYTES, &written, portMAX_DELAY);
+    }
 }
 
 // ---------- WebSocket ----------

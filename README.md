@@ -67,7 +67,8 @@ esp32talking/
     ├── adpcm_reference.py  # 三端 ADPCM 算法的 Python 逐位复刻,量化 SNR
     ├── check_consistency.py# 断言固件/S3/安卓三份 ADPCM 实现逐位一致
     ├── check_gain.py       # 采集削波与播放限幅的量化对比
-    └── check_fanout.py     # 服务器音频扇出并发性(慢端是否拖累同组)
+    ├── check_fanout.py     # 服务器音频扇出并发性(慢端是否拖累同组)
+    └── check_framework.py  # 优化后成对编解码逐位一致与环形缓冲等价性
 ```
 
 ### 已适配硬件
