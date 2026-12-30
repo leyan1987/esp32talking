@@ -33,18 +33,37 @@ static uint32_t pttRequestAt = 0;
 #define PTT_REQUEST_TIMEOUT_MS 2500
 
 // ---------- 播放环形缓冲 ----------
-// 裸 PCM 32KB/s 下 64KB ≈ 2 秒;96KB 会使经典 ESP32 的 DRAM 溢出,
-// M3 接入 ADPCM(8KB/s)后等效时长 ×4,届时可再加大
+// 裸 PCM 32KB/s 下 64KB ≈ 2 秒;ADPCM(8KB/s)下等效约 8 秒。
+// 96KB 会使经典 ESP32 的 DRAM 溢出,故保持 64KB。
 #define RING_SIZE (64 * 1024)
+#define PLAY_PRE_FILL_FRAMES  3    // 攒够 3 帧(60ms)再开播,吸收网络抖动
+#define PLAY_MAX_QUEUE_FRAMES 25   // 超过 25 帧(500ms)丢最旧帧,防止延迟越积越大
 
 // 帧感知环形缓冲:每帧前有 2 字节小端长度前缀,支持 PCM(640)/ADPCM(164) 混存
 static uint8_t ringBuf[RING_SIZE];
 static size_t ringHead = 0;  // 写入位置
 static size_t ringTail = 0;  // 读出位置
+static size_t ringFrames = 0;      // 完整帧数
+static bool   playStarted = false; // 预填充完成标志
 static uint32_t droppedFrames = 0;
 
 static size_t ringUsed() {
     return (ringHead + RING_SIZE - ringTail) % RING_SIZE;
+}
+
+// 丢弃最旧一帧(压延迟用)
+static void ringDropOldest() {
+    size_t used = ringUsed();
+    if (used < 2 || ringFrames == 0) return;
+    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    if (2 + len > used) {  // 头残缺,清空避免死循环
+        ringTail = ringHead;
+        ringFrames = 0;
+        return;
+    }
+    ringTail = (ringTail + 2 + len) % RING_SIZE;
+    ringFrames--;
+    droppedFrames++;
 }
 
 static void ringPush(const uint8_t *data, size_t len) {
@@ -61,26 +80,39 @@ static void ringPush(const uint8_t *data, size_t len) {
         ringBuf[ringHead] = data[i];
         ringHead = (ringHead + 1) % RING_SIZE;
     }
+    ringFrames++;
+    while (ringFrames > PLAY_MAX_QUEUE_FRAMES) ringDropOldest();
 }
 
-// 取出一帧到 out(容量 cap),返回帧长;帧未收全返回 0
+// 取出一帧到 out(容量 cap),返回帧长;帧未收全或未达预填充水位返回 0
 static size_t ringPop(uint8_t *out, size_t cap) {
+    if (ringFrames == 0) {
+        playStarted = false;  // 欠载,下次重新预填充
+        return 0;
+    }
     size_t used = ringUsed();
     if (used < 2) return 0;
     size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
     if (len > cap || 2 + len > used) return 0;
+    if (!playStarted) {
+        if (ringFrames < PLAY_PRE_FILL_FRAMES) return 0;
+        playStarted = true;
+    }
     ringTail = (ringTail + 2) % RING_SIZE;
     for (size_t i = 0; i < len; i++) {
         out[i] = ringBuf[ringTail];
         ringTail = (ringTail + 1) % RING_SIZE;
     }
+    ringFrames--;
     return len;
 }
 
 static void ringClear() {
     ringTail = ringHead;
+    ringFrames = 0;
+    playStarted = false;
     if (droppedFrames > 0) {
-        Serial.printf("[音频] 缓冲溢出丢弃 %u 帧\n", droppedFrames);
+        Serial.printf("[音频] 缓冲重置,丢弃 %u 帧\n", droppedFrames);
         droppedFrames = 0;
     }
 }
@@ -150,6 +182,12 @@ static int32_t micRaw[FRAME_SAMPLES];
 static int16_t pcmFrame[FRAME_SAMPLES];
 static int16_t playPcm[FRAME_SAMPLES];
 static uint8_t playBuf[FRAME_BYTES];
+// 直流阻断:INMP441 输出 24 位数据常带直流偏置(MEMS 常见几百~几千 LSB)。
+// 偏置会占掉 ADPCM 预测器的动态范围,表现为"人声一小就闷、一大就破"。
+// 一阶高通(约 5Hz),对语音频段几乎无损。
+static int32_t dcPrevIn = 0;
+static int32_t dcPrevOut = 0;
+#define DC_BLOCK_SHIFT 9
 
 static inline int16_t sat16(int32_t v) {
     if (v > 32767) return 32767;
@@ -163,8 +201,14 @@ static size_t micReadFrame() {
     i2s_read(I2S_NUM_0, micRaw, sizeof(micRaw), &bytesRead, portMAX_DELAY);
     size_t n = bytesRead / sizeof(int32_t);
     for (size_t i = 0; i < n; i++) {
-        // INMP441 输出 24 位数据左对齐在 32 位槽中,右移取高 16 位并施加增益
-        pcmFrame[i] = sat16((int32_t)micRaw[i] >> MIC_GAIN_SHIFT);
+        // INMP441 输出 24 位数据左对齐在 32 位槽中,右移取高 16 位并施加增益。
+        // MIC_GAIN_SHIFT 默认已改为 16(0dB):原来的 12(+24dB)会让正常说话
+        // 直接打到 sat16 上限,产生持续性削波爆音,这也是"音质差"的主要来源之一。
+        int32_t x = sat16((int32_t)micRaw[i] >> MIC_GAIN_SHIFT);
+        int32_t y = x - dcPrevIn + dcPrevOut - (dcPrevOut >> DC_BLOCK_SHIFT);
+        dcPrevIn = x;
+        dcPrevOut = y;
+        pcmFrame[i] = sat16(y);
     }
     return n * sizeof(int16_t);
 }
@@ -331,27 +375,42 @@ void loop() {
     ws.loop();
     ledUpdate();
 
-    // WiFi 看门狗:断开后每 5 秒重连一次
+    // WiFi 看门狗:断开后按退避重连(5s→10s→20s,封顶 30s + 抖动)
     static uint32_t lastWifiTry = 0;
+    static uint8_t wifiBackoff = 0;
     if (WiFi.status() == WL_CONNECTED) {
         if (!wifiOk) {
             wifiOk = true;
+            wifiBackoff = 0;
             Serial.printf("[WiFi] 已连接, IP: %s\n", WiFi.localIP().toString().c_str());
             lastWsTry = 0;  // 立即尝试连接服务器
         }
     } else {
         wifiOk = false;
-        if (millis() - lastWifiTry > 5000) {
+        uint32_t wait = 5000UL << (wifiBackoff > 2 ? 2 : wifiBackoff);  // 5/10/20s
+        wait += random(0, wait / 4 + 1);                                // 抖动,错开多机
+        if (millis() - lastWifiTry > wait) {
             lastWifiTry = millis();
+            if (wifiBackoff < 3) wifiBackoff++;
             WiFi.reconnect();
         }
     }
 
-    // WebSocket 看门狗:断开后每 5 秒重连一次
-    if (wifiOk && !wsOk && millis() - lastWsTry > 5000) {
-        lastWsTry = millis();
-        ws.disconnect();
-        ws.begin(cfg.host.c_str(), cfg.port, SERVER_PATH);
+    // WebSocket 看门狗:断开后按退避重连。
+    // 固定 5 秒会在服务器重启时让所有设备同步冲击(重连风暴),故加指数退避+抖动。
+    static uint8_t wsBackoff = 0;
+    if (wifiOk && !wsOk) {
+        uint32_t wait = 2000UL << (wsBackoff > 3 ? 3 : wsBackoff);  // 2/4/8/16s
+        if (wait > 30000UL) wait = 30000UL;
+        wait += random(0, wait / 4 + 1);
+        if (millis() - lastWsTry > wait) {
+            lastWsTry = millis();
+            if (wsBackoff < 4) wsBackoff++;
+            ws.disconnect();
+            ws.begin(cfg.host.c_str(), cfg.port, SERVER_PATH);
+        }
+    } else if (wsOk) {
+        wsBackoff = 0;  // 连上后清零退避
     }
 
     // PTT 按键(30ms 消抖)+ 话权状态机

@@ -30,6 +30,9 @@ venv/
 
 # ---- 数据库 / 运行时数据 ----
 *.db
+# WAL 模式的伴生文件(-wal/-shm),不忽略会把语音聊天记录带进版本库
+*.db-wal
+*.db-shm
 *.sqlite3
 logs/
 *.log
@@ -49,4 +52,5 @@ android/app/build/
 android/local.properties
 android/.idea/
 android/captures/
+*.apk
 *.apk.idsig

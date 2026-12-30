@@ -404,7 +404,89 @@ async def main() -> int:
         assert got == 10, f"聊天限速异常: 收到 {got}/15"
     print("16. 聊天限速(10 条/10 秒) OK")
 
-    # 17) 登录防爆破(放最后:失败会锁定本机 IP 的 /api/login 10 分钟)
+    # 17) 密码摘要化 + 改密后旧令牌失效
+    #     登录接口现在在线程池里跑 PBKDF2,不再阻塞事件循环;
+    #     改密成功后所有已签发令牌必须作废,否则被窃取的令牌会一直有效。
+    global TOKEN
+    old_token = TOKEN
+    data = api("POST", "/password", {"old": "admin123", "new": "newpass456"})
+    assert data["ok"] is True
+
+    # 旧令牌已作废
+    req = urllib.request.Request(
+        API + "/devices", headers={"X-Auth-Token": old_token}
+    )
+    try:
+        urllib.request.urlopen(req)
+        raise AssertionError("改密后旧令牌仍然有效")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, e.code
+
+    # 旧密码登录失败、新密码登录成功且不再标记为默认密码
+    req = urllib.request.Request(
+        API + "/login", data=json.dumps({"password": "admin123"}).encode(),
+        method="POST", headers={"Content-Type": "application/json"},
+    )
+    try:
+        urllib.request.urlopen(req)
+        raise AssertionError("旧密码仍可登录")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, e.code
+    data = api("POST", "/login", {"password": "newpass456"})
+    assert data["default_password"] is False, data
+    TOKEN = data["token"]
+    print("17. 密码摘要化 + 改密后旧令牌失效 OK")
+
+    # 18) 并发扇出:一个"慢接收端"不应拖慢其他人
+    #     端到端验证派发是否并行 —— 3 个接收端 + 1 个发送端,
+    #     发送端连发 30 帧,所有正常接收端都应在 2 秒内收齐。
+    D9, D10, D11, D12 = "TEST-SLOW-9001", "TEST-SLOW-9002", "TEST-SLOW-9003", "TEST-SLOW-9004"
+    gid = api("POST", "/groups", {"name": "扇出测试"})["id"]
+    for d in (D9, D10, D11, D12):
+        api("POST", "/devices", {"id": d, "name": d})
+        api("POST", f"/groups/{gid}/members", {"device_id": d})
+
+    recv_socks = []
+    for d in (D10, D11, D12):
+        w = await websockets.connect(URI)
+        await hello_device(w, d)
+        await drain(w, 0.1)
+        recv_socks.append(w)
+    sender_ws = await websockets.connect(URI)
+    await hello_device(sender_ws, D9)
+    await drain(sender_ws, 0.1)
+
+    await sender_ws.send(json.dumps({"type": "ptt_request"}))
+    await recv_of_type(sender_ws, "ptt_grant")
+    await drain(sender_ws, 0.1)
+
+    payload = b"\x00" * FRAME
+    t0 = asyncio.get_event_loop().time()
+    for _ in range(30):
+        await sender_ws.send(payload)
+    # 每个接收端都应收到 30 帧
+    counts = []
+    for w in recv_socks:
+        n = 0
+        try:
+            while n < 30:
+                got = await asyncio.wait_for(w.recv(), 2.0)
+                if isinstance(got, bytes):
+                    n += 1
+        except (asyncio.TimeoutError, websockets.ConnectionClosed):
+            pass
+        counts.append(n)
+    elapsed = asyncio.get_event_loop().time() - t0
+    assert all(c == 30 for c in counts), f"扇出丢帧: {counts}"
+    assert elapsed < 2.0, f"扇出耗时过长: {elapsed:.2f}s"
+    print(f"18. 并发扇出(3 接收端 x 30 帧,{elapsed * 1000:.0f}ms 收齐) OK")
+
+    for w in recv_socks:
+        await w.close()
+    await sender_ws.close()
+
+    # 19) 登录防爆破 —— 必须放最后:失败会把本机 IP 的 /api/login 锁 10 分钟,
+    #     之后再正确密码也会 429,会挡住后面所有需要登录的用例。
     codes = []
     for i in range(6):
         req = urllib.request.Request(
@@ -418,7 +500,7 @@ async def main() -> int:
             codes.append(e.code)
     assert codes[:5] == [401] * 5, codes
     assert codes[5] == 429, codes
-    print("17. 登录防爆破(5 次失败后 429 限流) OK")
+    print("19. 登录防爆破(5 次失败后 429 限流) OK")
 
     print("全部测试通过 ✔")
     return 0

@@ -151,6 +151,12 @@ static String curGroupCode = "";   // 当前(优化显示的)组号
 static String dispMsg = "";        // 临时提示(如"群号不存在")
 static uint32_t msgUntil = 0;      // 提示有效截止时间
 
+// 对端讲话状态(服务器广播 ptt_status 驱动)。
+// 原先固件完全忽略这条消息:别人正在说话时屏幕上毫无提示,用户按 PTT
+// 只会被服务器拒绝、然后一脸茫然。对讲机最基本的"谁在说"必须可见。
+static String floorHolderName = "";   // 持话权者昵称,空 = 无人说话
+static uint32_t micLevel = 0;         // 采集电平 0~100(仅讲话时更新)
+
 // ---------- UI 布局(竖屏 240x320) ----------
 #define STATUS_H   52
 #define CELL_W     34
@@ -181,6 +187,7 @@ static const char *LBL_SETUP   = "SETUP";
 static const char *LBL_PTT_IDLE = "HOLD TO TALK (PTT)";
 static const char *LBL_PTT_REQ  = "REQUESTING...";
 static const char *LBL_PTT_TALK = "TALKING...";
+static const char *LBL_PTT_BUSY = "OTHERS TALKING";
 
 // 重置确认界面
 static bool askSetup = false;
@@ -199,8 +206,12 @@ static int codeLen = 0;
 static bool uiNeedRedraw = true;
 static bool pttTouchHeld = false;  // 触摸 PTT 区域是否正被按住
 
-// ---------- 播放环形缓冲(帧感知:2字节长度前缀) ----------
+// ---------- 播放环形缓冲(帧感知:2字节长度前缀 + 帧计数) ----------
+// 96KB @ADPCM(164B/帧) 约 600 帧 ≈ 12 秒,只作抖动吸收用;
+// 真正决定端到端延迟的是下面两个水位:攒够 PRE_FILL 才开始播,超过 MAX 就丢最旧帧。
 #define RING_SIZE (96 * 1024)
+#define PLAY_PRE_FILL_FRAMES  3    // 预填充 3 帧(60ms)再开播,消除网络抖动造成的断续
+#define PLAY_MAX_QUEUE_FRAMES 25   // 缓冲 >25 帧(500ms)判为下游卡顿:丢最旧帧压住延迟
 // 缓冲放 PSRAM:8MB OPI 富余,省出 96KB 宝贵的内部 RAM(DMA 不经过此缓冲,无性能影响)
 static uint8_t *ringBuf = nullptr;
 
@@ -213,10 +224,27 @@ static void ringAlloc() {
 }
 static size_t ringHead = 0;
 static size_t ringTail = 0;
+static size_t ringFrames = 0;        // 缓冲内完整帧数(用于水位判断,不用字节数)
+static bool   playStarted = false;   // 预填充完成后才置位,避免刚收到 1 帧就开始播
 static uint32_t droppedFrames = 0;
 
 static size_t ringUsed() {
     return (ringHead + RING_SIZE - ringTail) % RING_SIZE;
+}
+
+// 丢弃最旧一帧(用于水位过高时压延迟)
+static void ringDropOldest() {
+    size_t used = ringUsed();
+    if (used < 2 || ringFrames == 0) return;
+    size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
+    if (2 + len > used) {  // 头残缺,直接清空避免死循环
+        ringTail = ringHead;
+        ringFrames = 0;
+        return;
+    }
+    ringTail = (ringTail + 2 + len) % RING_SIZE;
+    ringFrames--;
+    droppedFrames++;
 }
 
 static void ringPush(const uint8_t *data, size_t len) {
@@ -233,44 +261,79 @@ static void ringPush(const uint8_t *data, size_t len) {
         ringBuf[ringHead] = data[i];
         ringHead = (ringHead + 1) % RING_SIZE;
     }
+    ringFrames++;
+    // 水位过高:说明播放跟不上(下游卡顿/CPU 被占),丢最旧帧把延迟压回去。
+    // 不这么做会出现"越说越延迟",最后累积到十几秒。
+    while (ringFrames > PLAY_MAX_QUEUE_FRAMES) {
+        ringDropOldest();
+    }
 }
 
 static size_t ringPop(uint8_t *out, size_t cap) {
+    if (ringFrames == 0) {
+        playStarted = false;  // 欠载:下次重新做预填充,避免持续"播一下停一下"
+        return 0;
+    }
     size_t used = ringUsed();
     if (used < 2) return 0;
     size_t len = ringBuf[ringTail] | ((size_t)ringBuf[(ringTail + 1) % RING_SIZE] << 8);
     if (len > cap || 2 + len > used) return 0;
+    // 预填充:缓冲里攒够 PLAY_PRE_FILL_FRAMES 帧再开播,吸收网络抖动
+    if (!playStarted) {
+        if (ringFrames < PLAY_PRE_FILL_FRAMES) return 0;
+        playStarted = true;
+    }
     ringTail = (ringTail + 2) % RING_SIZE;
     for (size_t i = 0; i < len; i++) {
         out[i] = ringBuf[ringTail];
         ringTail = (ringTail + 1) % RING_SIZE;
     }
+    ringFrames--;
     return len;
 }
 
 static void ringClear() {
     ringTail = ringHead;
+    ringFrames = 0;
+    playStarted = false;
     if (droppedFrames > 0) {
-        Serial.printf("[audio] buffer overflow, dropped %u frames\n", droppedFrames);
+        Serial.printf("[audio] buffer reset, dropped %u frames\n", droppedFrames);
         droppedFrames = 0;
     }
 }
 
-// ---------- I2S(半双工模式切换) ----------
-// 空闲 = TX(播放);持话权 = RX(采集)。ES8311 全程已就绪。
+// ---------- I2S(全双工常驻,不再来回切换方向) ----------
+// 板上 DO(8) 与 DI(6) 是两根独立数据线,ES8311 本身支持同时收发。
+// 老实现"空闲 TX / 拿话权 RX"来回复用同一个 I2S,每次切换都要
+// i2s_driver_uninstall + i2s_driver_install,耗时几十到几百毫秒,
+// 正好吃掉用户按下 PTT 后的开头几个字,并伴随切换爆音。
+// 现在开机装一次全双工驱动,收发并行:说话时照样能收到对端音频(不再屏蔽),
+// 按 PTT 即刻出声,没有驱动装卸延迟。
 static int16_t playPcm[adpcm::SAMPLES_PER_FRAME];
 static int16_t playStereo[adpcm::SAMPLES_PER_FRAME * 2];
 static uint8_t playBuf[adpcm::PCM_FRAME_BYTES];
-static int micSlot = -1;  // ES8311 采集槽位:0=左 1=右(进入采集时自动探测)
+// ES8311 采集槽位:0=左 1=右,-1=尚未探测。
+// 关键:探测结果只做一次并长期缓存(复位只在开机/配网重启后)。
+// 老实现每次进入采集都重置为 -1,导致每按一次 PTT 都先丢 16 帧重新探测,
+// 用户体感就是"按下 PTT 后前两个字被吃掉"(约 320ms)。
+static int micSlot = -1;
 static int16_t pcmFrame[adpcm::SAMPLES_PER_FRAME];
+// 直流阻断:ES8311/INMP441 输出带直流偏置,会占掉 ADPCM 预测器的动态范围,
+// 表现为"语音一大就糊"。一阶高通,对 300Hz 以上语音几乎无损。
+static int32_t dcPrevIn = 0;
+static int32_t dcPrevOut = 0;
+#define DC_BLOCK_SHIFT 9   // alpha = 1 - 1/512,fc ≈ 5Hz
 #if USE_ADPCM
 static uint8_t adpcmFrame[adpcm::ADPCM_FRAME_BYTES];
 static adpcm::Encoder enc;
 #endif
+static bool i2sUp = false;
 
-static void i2sInstallTx() {
+// 全双工安装:一次装好,收发都在 I2S_NUM_0 上并行
+static void i2sInstallDuplex() {
+    if (i2sUp) return;
     i2s_config_t cfg = {
-        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
         .sample_rate = SAMPLE_RATE,
         .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
         .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
@@ -279,6 +342,7 @@ static void i2sInstallTx() {
         .dma_buf_count = 8,
         .dma_buf_len = 256,
         .use_apll = false,
+        // 播放缓冲欠载时补零,避免重复最后一帧产生"哒哒"声
         .tx_desc_auto_clear = true,
         .fixed_mclk = SAMPLE_RATE * 256,
         .mclk_multiple = I2S_MCLK_MULTIPLE_256,
@@ -288,48 +352,28 @@ static void i2sInstallTx() {
         .mck_io_num = I2S_MCLK_PIN,
         .bck_io_num = I2S_BCLK_PIN,
         .ws_io_num = I2S_WS_PIN,
-        .data_out_num = I2S_DO_PIN,
-        .data_in_num = I2S_PIN_NO_CHANGE,
+        .data_out_num = I2S_DO_PIN,   // 播放
+        .data_in_num = I2S_DI_PIN,    // 采集
     };
     ESP_ERROR_CHECK(i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL));
     ESP_ERROR_CHECK(i2s_set_pin(I2S_NUM_0, &pins));
-    // 保证 ES8311 输入数据线有确定电平
-    pinMode(I2S_DI_PIN, OUTPUT);
-    digitalWrite(I2S_DI_PIN, LOW);
-}
-
-static void i2sInstallRx() {
-    i2s_config_t cfg = {
-        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
-        .sample_rate = SAMPLE_RATE,
-        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
-        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 8,
-        .dma_buf_len = 256,
-        .use_apll = false,
-        .tx_desc_auto_clear = false,
-        .fixed_mclk = SAMPLE_RATE * 256,
-        .mclk_multiple = I2S_MCLK_MULTIPLE_256,
-        .bits_per_chan = I2S_BITS_PER_CHAN_16BIT,
-    };
-    i2s_pin_config_t pins = {
-        .mck_io_num = I2S_MCLK_PIN,
-        .bck_io_num = I2S_BCLK_PIN,
-        .ws_io_num = I2S_WS_PIN,
-        .data_out_num = I2S_PIN_NO_CHANGE,
-        .data_in_num = I2S_DI_PIN,
-    };
-    i2s_driver_uninstall(I2S_NUM_0);
-    ESP_ERROR_CHECK(i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL));
-    ESP_ERROR_CHECK(i2s_set_pin(I2S_NUM_0, &pins));
-    micSlot = -1;  // 重新探测有效声道
+    i2sUp = true;
+    Serial.println("[audio] i2s duplex installed (tx+rx)");
 }
 
 static void i2sStop() {
+    if (!i2sUp) return;
     i2s_driver_uninstall(I2S_NUM_0);
+    i2sUp = false;
 }
+
+// 兼容旧调用点:方向切换已不需要,保留空实现避免误改
+static void i2sInstallTx() { i2sInstallDuplex(); }
+static void i2sInstallRx() {
+    dcPrevIn = 0;
+    dcPrevOut = 0;
+}
+
 
 // ES8311 DAC 输入在 RX 期间无数据,静音 DAC 避免噪声;TX 恢复后解除
 static void codecDacMute(bool m) {
@@ -364,33 +408,88 @@ static void speakerFeed() {
     i2s_write(I2S_NUM_0, playStereo, frames * 2 * sizeof(int16_t), &written, portMAX_DELAY);
 }
 
+// 安全前缀比较:要比的字符个数固定,但不指望 p 后面有 '\0' 之外的保证,
+// 所以逐字符比、遇 '\0' 就停(不依赖 SDK 是否提供 strncmp)。
+static bool strHasPrefix(const char *p, const char *lit) {
+    if (p == nullptr) return false;
+    for (int i = 0; lit[i]; i++) {
+        if (p[i] != lit[i]) return false;
+    }
+    return true;
+}
+
+// 丢弃 RX DMA 里堆积的陈旧样本。
+//
+// 全双工常驻后 RX DMA 一直在跑,而空闲时主循环只喂播放、不读麦克风,
+// 那 8x256 的 RX 环(约 128ms)会被空闲期的旧数据填满并持续覆盖。
+// 若不在按下 PTT 的瞬间清空,开头读到的就是空闲期的陈旧内容,
+// 听感是"按下去先冒出一点之前的杂音/停顿",正是本轮要消灭的开口丢字。
+// 这里用超时 0 读到底,把环抽干;调用点只在状态切换到 HOLDING 时(约 1~2ms)。
+static void micFlushRx() {
+    static int16_t junk[adpcm::SAMPLES_PER_FRAME * 2];
+    size_t bytesRead = 0;
+    int guard = 0;
+    do {
+        bytesRead = 0;
+        i2s_read(I2S_NUM_0, junk, sizeof(junk), &bytesRead, 0);
+    } while (bytesRead > 0 && ++guard < 8);
+    // 重置直流阻断状态,避免把空闲期的偏置带进第一帧
+    dcPrevIn = 0;
+    dcPrevOut = 0;
+}
+
 // 采集一帧(20ms,阻塞立体声帧) -> pcmFrame(单声道 PCM),返回 PCM 字节数。
-// ES8311 ADC 数据可能在左或右槽位:首次进入采集时按能量自动探测。
+// ES8311 ADC 数据可能在左或右槽位:整个开机周期只探测一次(见 micProbeOnce)。
 static size_t micReadFrame() {
     static int16_t stereo[adpcm::SAMPLES_PER_FRAME * 2];
     size_t bytesRead = 0;
     i2s_read(I2S_NUM_0, stereo, sizeof(stereo), &bytesRead, portMAX_DELAY);
     size_t n = bytesRead / (sizeof(int16_t) * 2);
     if (micSlot < 0) {
-        // 前 16 帧统计左右槽能量,选大者为有效声道
-        static double sumL = 0, sumR = 0;
-        static int probeFrames = 0;
+        // 尚未探测(仅开机首帧可能发生):本次返回静音,由 micProbeOnce 完成探测
+        memset(pcmFrame, 0, sizeof(pcmFrame));
+        return n * sizeof(int16_t);
+    }
+    // 取有效声道 + 直流阻断(一阶高通)。顺序很重要:先去直流再编码,
+    // 否则偏置会挤占 ADPCM 量化台阶,小声没人声、大声就破音。
+    for (size_t i = 0; i < n; i++) {
+        int32_t x = stereo[i * 2 + micSlot];
+        int32_t y = x - dcPrevIn + dcPrevOut - (dcPrevOut >> DC_BLOCK_SHIFT);
+        dcPrevIn = x;
+        dcPrevOut = y;
+        if (y > 32767) y = 32767;
+        if (y < -32768) y = -32768;
+        pcmFrame[i] = (int16_t)y;
+    }
+    return n * sizeof(int16_t);
+}
+
+// 开机时探测一次 ES8311 采集槽位:在全双工模式下读若干帧比能量。
+// 全双工后无需来回装卸驱动,这段开销只在开机出现(约 150ms,用户无感)。
+static void micProbeOnce() {
+    if (micSlot >= 0) return;
+    i2sInstallDuplex();
+    static int16_t stereo[adpcm::SAMPLES_PER_FRAME * 2];
+    double sumL = 0, sumR = 0;
+    int goodFrames = 0;
+    for (int f = 0; f < 12 && goodFrames < 8; f++) {
+        size_t bytesRead = 0;
+        i2s_read(I2S_NUM_0, stereo, sizeof(stereo), &bytesRead, pdMS_TO_TICKS(100));
+        size_t n = bytesRead / (sizeof(int16_t) * 2);
+        if (n == 0) continue;
         for (size_t i = 0; i < n; i++) {
             double l = stereo[i * 2], r = stereo[i * 2 + 1];
             sumL += l * l;
             sumR += r * r;
         }
-        probeFrames++;
-        if (probeFrames >= 16) {
-            micSlot = (sumR > sumL) ? 1 : 0;
-            Serial.printf("[audio] mic slot = %s\n", micSlot == 0 ? "LEFT" : "RIGHT");
-        }
-        return 0;
+        goodFrames++;
     }
-    for (size_t i = 0; i < n; i++) {
-        pcmFrame[i] = stereo[i * 2 + micSlot];
-    }
-    return n * sizeof(int16_t);
+    micSlot = (sumR > sumL) ? 1 : 0;
+    Serial.printf("[audio] mic slot probed = %s (L=%.0f R=%.0f)\n",
+                  micSlot == 0 ? "LEFT" : "RIGHT", sumL, sumR);
+    if (goodFrames == 0) Serial.println("[audio] WARNING: mic probe read no data, using LEFT");
+    dcPrevIn = 0;
+    dcPrevOut = 0;
 }
 
 // ---------- UI 辅助 ----------
@@ -411,6 +510,54 @@ static void setMsg(const String &m) {
     dispMsg = m;
     msgUntil = millis() + 3000;
     uiNeedRedraw = true;
+}
+
+// 只重绘状态栏底部的 4px 电平条与"对端讲话"指示。
+//
+// 为什么不复用 uiRender():整屏重绘 240x320 @SPI40MHz 要 15~25ms,
+// 而音频帧周期只有 20ms —— 电平如果每 100ms 触发一次整屏刷新,
+// 说话时会周期性打乱采集/播放节拍(听感是"卡一下")。
+// 这里只碰状态栏那几行像素,代价在 1ms 以内。
+static void uiRenderLevel() {
+    // 4px 电平条(自己说话时显示采集电平)
+    int barW = (int)(micLevel * 240 / 100);
+    if (barW < 0) barW = 0;
+    if (barW > 240) barW = 240;
+    lcd.fillRect(0, STATUS_H - 4, 240, 4, UI_RGB(12, 24, 40));
+    if (barW > 0) {
+        // 电平越高越偏黄/红,方便一眼看出"是不是快爆了"
+        uint32_t c = (micLevel > 85) ? TFT_RED
+                      : (micLevel > 60) ? TFT_ORANGE
+                                        : TFT_GREEN;
+        lcd.fillRect(0, STATUS_H - 4, barW, 4, c);
+    }
+}
+
+// 状态栏右侧的"对端讲话"标记(只重绘那一小块)
+static void uiRenderFloorTag() {
+    const int tagW = 118, tagH = 18, tagX = 240 - tagW - 2, tagY = 4;
+    uint32_t bg = UI_RGB(12, 24, 40);
+    lcd.fillRect(tagX, tagY, tagW, tagH, bg);
+    bool otherTalking = (floorHolderName.length() > 0) && (pttState != PTT_HOLDING);
+    if (otherTalking) {
+        lcd.fillRoundRect(tagX, tagY, tagW, tagH, 4, UI_RGB(150, 40, 40));
+        lcd.setTextDatum(lgfx::textdatum_t::middle_center);
+        lcd.setFont(&fonts::Font2);
+        lcd.setTextColor(TFT_WHITE, UI_RGB(150, 40, 40));
+        // 默认字体 Font2 只含 ASCII:中文昵称直接画会变方块。
+        // 只挑出 ASCII 字母数字做标注,没有就显示 TALK;再截断防止溢出徽标。
+        String ascii;
+        for (int i = 0; i < (int)floorHolderName.length() && ascii.length() < 9; i++) {
+            char ch = floorHolderName[i];
+            if (ch >= 32 && ch <= 126) ascii += ch;
+        }
+        while (ascii.length() > 0 && ascii.charAt(ascii.length() - 1) == ' ') {
+            ascii = ascii.substring(0, ascii.length() - 1);
+        }
+        if (ascii.length() == 0) ascii = "TALK";
+        lcd.drawString("RX " + ascii, tagX + tagW / 2, tagY + tagH / 2);
+        lcd.setTextDatum(lgfx::textdatum_t::top_left);
+    }
 }
 
 // 完整重绘界面
@@ -459,6 +606,13 @@ static void uiRender() {
     lcd.setCursor(4, 42);
     lcd.print(statusLine);
 
+    // 状态栏底部 4px 电平条:讲话时显示采集电平。
+    // 单独做成一个只画这 4px 的轻量函数(uiRenderLevel),因为电平每秒变 5~10 次,
+    // 走整屏重绘(15~25ms)会把 20ms 的音频节拍直接打乱。
+    lcd.fillRect(0, STATUS_H - 4, 240, 4, UI_RGB(12, 24, 40));
+    // 右上角"对端讲话"标记
+    uiRenderFloorTag();
+
     // 组号标题
     lcd.setTextColor(TFT_CYAN, TFT_BLACK);
     lcd.setCursor(8, 56);
@@ -493,12 +647,17 @@ static void uiRender() {
         }
     }
 
-    // PTT 发送语音按钮(颜色随话权状态变化)
-    const char *pttLabel = (pttState == PTT_HOLDING) ? LBL_PTT_TALK
+    // PTT 发送语音按钮(文案与配色随话权状态变化)
+    // 第四种状态:对端正在讲话。以前这种情况下按钮仍是"HOLD TO TALK"的蓝色,
+    // 用户按下去只会被服务器拒绝,完全不知道"现在没轮到我说"。
+    bool otherTalking = (floorHolderName.length() > 0) && (pttState != PTT_HOLDING);
+    const char *pttLabel = (pttState == PTT_HOLDING)     ? LBL_PTT_TALK
                            : (pttState == PTT_REQUESTING) ? LBL_PTT_REQ
+                           : otherTalking                 ? LBL_PTT_BUSY
                                                           : LBL_PTT_IDLE;
     uint32_t pttBg = (pttState == PTT_HOLDING)     ? UI_RGB(20, 180, 20)
                      : (pttState == PTT_REQUESTING) ? UI_RGB(180, 180, 30)
+                     : otherTalking                 ? UI_RGB(90, 90, 90)
                                                     : UI_RGB(40, 40, 140);
     uiDrawBtn(PTT_X, PTT_Y, PTT_W, PTT_H, pttLabel, pttBg, TFT_WHITE);
 
@@ -586,9 +745,20 @@ static void handleTouch() {
     int16_t tx = 0, ty = 0;
     bool touching = lcd.getTouch(&tx, &ty);
     if (touching) {
-        if (!askSetup && pointInRect(PTT_X, PTT_Y, PTT_W, PTT_H, tx, ty)) pttTouchHeld = true;
+        bool onPtt = !askSetup && pointInRect(PTT_X, PTT_Y, PTT_W, PTT_H, tx, ty);
+        // 按下沿立即给视觉反馈:轻点一下时服务器可能还没授权(要等 ptt_grant),
+        // 若完全靠状态机驱动,用户会觉得"按了没反应"而反复猛按。
+        // 这里只在按下/松开的那一瞬间补一次局部绘制,代价极小。
+        if (onPtt && !touchPrev) {
+            lcd.drawRoundRect(PTT_X, PTT_Y, PTT_W, PTT_H, 6, TFT_WHITE);
+        }
+        if (onPtt) pttTouchHeld = true;
         if (!touchPrev) onTap(tx, ty);
     } else {
+        if (pttTouchHeld) {
+            // 松开时擦掉按下高亮(重绘整颗按钮,恢复状态机配色)
+            uiNeedRedraw = true;
+        }
         pttTouchHeld = false;
     }
     touchPrev = touching;
@@ -640,6 +810,55 @@ static void onWsEvent(WStype_t type, uint8_t *payload, size_t len) {
                     pttState = PTT_IDLE;
                     uiNeedRedraw = true;
                     Serial.println("[PTT] floor preempted");
+                }
+            } else if (strstr((const char *)payload, "\"ptt_status\"") != nullptr) {
+                // 群内话权广播:记录"谁在说话",用于界面显示。
+                // 注意不能直接 strstr("\"held\":true") —— 服务器的 json.dumps 会在
+                // 冒号后带空格("held": true),精确串匹配会永远不命中。
+                // 这里找 "held" 后跳过空白再看是不是 true,对两种写法都成立。
+                bool held = false;
+                String who = "";
+                const char *hp = strstr((const char *)payload, "\"held\"");
+                if (hp) {
+                    const char *p = hp + 6;
+                    while (*p == ':' || *p == ' ' || *p == '\t') p++;
+                    held = strHasPrefix(p, "true");
+                }
+                if (held) {
+                    const char *m = strstr((const char *)payload, "\"holder_name\"");
+                    if (m) {
+                        const char *q = strchr(m, ':');
+                        if (q) {
+                            const char *s = strchr(q, '"');
+                            if (s) {
+                                s++;
+                                const char *e = strchr(s, '"');
+                                if (e) who = String(s).substring(0, (int)(e - s));
+                            }
+                        }
+                    }
+                    // 广播也包含自己持话权的情况:用 holder_id 与本机 MAC 比对,
+                    // 自己也当成"对端在说"会让按钮一直显示 OTHERS TALKING。
+                    // 只在"确实不是自己"时才留作对端指示。
+                    const char *im = strstr((const char *)payload, "\"holder_id\"");
+                    if (im) {
+                        const char *iq = strchr(im, ':');
+                        if (iq) {
+                            const char *is = strchr(iq, '"');
+                            if (is) {
+                                is++;
+                                const char *ie = strchr(is, '"');
+                                if (ie) {
+                                    String hid = String(is).substring(0, (int)(ie - is));
+                                    if (hid == WiFi.macAddress()) who = "";
+                                }
+                            }
+                        }
+                    }
+                }
+                if (who != floorHolderName) {
+                    floorHolderName = who;
+                    uiNeedRedraw = true;
                 }
             } else if (strstr((const char *)payload, "\"error\"") != nullptr) {
                 // 提取 message 字段给用户提示(如"群号不存在")
@@ -729,6 +948,10 @@ void setup() {
     i2sInstallTx();
     digitalWrite(PA_EN_PIN, LOW);  // 使能功放
 
+    // 开机探测一次麦克风槽位:把 320ms 的探测开销从"用户按 PTT 那一刻"挪到开机,
+    // 这样第一次说话也不会丢字。
+    micProbeOnce();
+
     ws.begin(cfg.host.c_str(), cfg.port, SERVER_PATH);
     ws.onEvent(onWsEvent);
     ws.enableHeartbeat(15000, 3000, 2);  // 心跳:空闲时 ping/pong 探测死连接
@@ -775,28 +998,42 @@ void loop() {
     }
     ws.loop();
 
-    // WiFi 看门狗
+    // WiFi 看门狗(指数退避 + 抖动,避免多机同步冲击 AP)
     static uint32_t lastWifiTry = 0;
+    static uint8_t wifiBackoff = 0;
     if (WiFi.status() == WL_CONNECTED) {
         if (!wifiOk) {
             wifiOk = true;
+            wifiBackoff = 0;
             dispWifi = "WiFi: " + WiFi.localIP().toString();
             uiNeedRedraw = true;
             lastWsTry = 0;
         }
     } else {
         wifiOk = false;
-        if (millis() - lastWifiTry > 5000) {
+        uint32_t wait = 5000UL << (wifiBackoff > 2 ? 2 : wifiBackoff);
+        wait += random(0, wait / 4 + 1);
+        if (millis() - lastWifiTry > wait) {
             lastWifiTry = millis();
+            if (wifiBackoff < 3) wifiBackoff++;
             WiFi.reconnect();
         }
     }
 
-    // WebSocket 看门狗
-    if (wifiOk && !wsOk && millis() - lastWsTry > 5000) {
-        lastWsTry = millis();
-        ws.disconnect();
-        ws.begin(cfg.host.c_str(), cfg.port, SERVER_PATH);
+    // WebSocket 看门狗(指数退避 + 抖动)
+    static uint8_t wsBackoff = 0;
+    if (wifiOk && !wsOk) {
+        uint32_t wait = 2000UL << (wsBackoff > 3 ? 3 : wsBackoff);
+        if (wait > 30000UL) wait = 30000UL;
+        wait += random(0, wait / 4 + 1);
+        if (millis() - lastWsTry > wait) {
+            lastWsTry = millis();
+            if (wsBackoff < 4) wsBackoff++;
+            ws.disconnect();
+            ws.begin(cfg.host.c_str(), cfg.port, SERVER_PATH);
+        }
+    } else if (wsOk) {
+        wsBackoff = 0;
     }
 
 #if TOUCH_ENABLED
@@ -844,29 +1081,41 @@ void loop() {
         Serial.println("[PTT] floor request timeout");
     }
 
-    // 话权状态切换时切换 I2S 方向与屏幕提示
+    // 话权状态变化:只做轻量处理(屏幕刷新 + DAC 静音),不再装卸 I2S 驱动。
+    // 静音 DAC 是为了防空口拾音形成声学回环:按住说话时若喇叭仍在播缓冲里的
+    // 对端语音,会被自己的麦克风收进去再传回去。这一步只有两次 I2C 写(~1ms),
+    // 相比原来的驱动重装(几十~几百 ms)几乎无感。
     static PttState lastPttShown = PTT_IDLE;
-    static bool audioModeRx = false;  // false=TX(播放) true=RX(采集)
-    if (pttState == PTT_HOLDING && !audioModeRx) {
-        i2sStop();
-        i2sInstallRx();
-        codecDacMute(true);
-        audioModeRx = true;
-        Serial.println("[audio] switch to capture");
-    } else if (pttState != PTT_HOLDING && audioModeRx) {
-        i2sStop();
-        i2sInstallTx();
-        codecDacMute(false);
-        audioModeRx = false;
-        Serial.println("[audio] switch to playback");
-    }
     if (lastPttShown != pttState) {
         lastPttShown = pttState;
         uiNeedRedraw = true;
+        if (pttState == PTT_HOLDING) {
+            ringClear();          // 丢掉开口前残留的对端音频
+            codecDacMute(true);
+            enc.reset();          // 编码器从干净状态起算,首帧不会有拖尾
+            micFlushRx();         // 抽干 RX 环里空闲期堆积的陈旧样本
+        } else {
+            codecDacMute(false);
+            uiNeedRedraw = true;   // 松开后立即补刷,让按钮马上退出 TALKING 状态
+        }
     }
 
     if (pttState == PTT_HOLDING) {
         size_t n = micReadFrame();
+        // 采集电平(0~100):让用户看见自己的声音确实被录进去了。
+        // 半双工最容易出的问题就是按住说了但麦克风没声(静音键/增益过低),
+        // 以前屏上毫无反馈,只能等对端说"听不到"。
+        // 用峰值而非 RMS:峰值对"开没开麦"更敏感,数值也更稳定不抖。
+        int32_t peak = 0;
+        for (size_t i = 0; i < n / sizeof(int16_t); i++) {
+            int32_t v = pcmFrame[i];
+            if (v < 0) v = -v;   // 用 int32 取绝对值,-32768 不会溢出回绕
+            if (v > peak) peak = v;
+        }
+        uint32_t lv = (uint32_t)peak * 100 / 32768;
+        if (lv > 100) lv = 100;
+        // 轻度平滑:下降时慢一点(避免数字跳动),上升立即跟随
+        micLevel = (lv > micLevel) ? lv : (micLevel * 3 + lv) / 4;
         if (wsOk && n > 0) {
 #if USE_ADPCM
             size_t m = enc.encode(pcmFrame, adpcmFrame);
@@ -876,14 +1125,33 @@ void loop() {
 #endif
         }
     } else {
+        // 空闲时给播放留时间片(读一帧约 20ms,天然限速)
+        micLevel = 0;
         speakerFeed();
         delay(2);
     }
 
-    // 界面有变化时整屏重绘(状态/组号/话权/按键)
+    // 电平条:只重绘状态栏那 4px,不触发整屏刷新。
+    // 每 100ms 一次(与安卓侧的节流一致),代价 <1ms,不影响 20ms 音频节拍。
+    static uint32_t lastLevelDraw = 0;
+    if (millis() - lastLevelDraw > 100) {
+        lastLevelDraw = millis();
+        uiRenderLevel();
+    }
+
+    // 整屏重绘代价大(240x320 @ SPI 40MHz 约 15~25ms),而音频帧周期只有 20ms。
+    // 说话期间整屏刷新会直接把音频节拍打乱(听感是"卡一下")。
+    // 所以持话权时只推迟重绘,等松开后再补刷;非说话时立即刷新。
     if (uiNeedRedraw) {
-        uiRender();
-        uiNeedRedraw = false;
+        static uint32_t lastDraw = 0;
+        bool talking = (pttState == PTT_HOLDING);
+        // 说话时最多 1 秒刷一次(仅状态文字变化,做局部刷新代价仍低于整屏);
+        // 空闲时立刻刷
+        if (!talking || millis() - lastDraw > 1000) {
+            uiRender();
+            uiNeedRedraw = false;
+            lastDraw = millis();
+        }
     }
 }
 

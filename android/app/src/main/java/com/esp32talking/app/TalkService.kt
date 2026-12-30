@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -14,6 +17,8 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Handler
@@ -100,14 +105,19 @@ class TalkService : Service() {
     companion object {
         private const val TAG = "esp32talking"
         private const val CHANNEL_ID = "esp32talking"
+        private const val CHANNEL_CHAT = "esp32talking_chat"
         private const val NOTIF_ID = 1
+        private const val NOTIF_ID_CHAT = 2
         private const val PREFS = "cfg"
         private const val KEY_SERVER = "server"
         private const val KEY_RECOVERY = "recovery_code"
         private const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 320          // 20ms
         private const val FRAME_BYTES = FRAME_SAMPLES * 2
-        private const val MAX_QUEUE_FRAMES = 150       // 约 3 秒播放缓冲
+        // 播放水位:3 帧(60ms)预填充吸收抖动;超过 25 帧(500ms)丢最旧压延迟。
+        // 原来的 150 帧(3 秒)等于允许延迟一直累积,是"越说越延迟"的根源。
+        private const val PRE_FILL_FRAMES = 3
+        private const val MAX_QUEUE_FRAMES = 25
         // 软件播放增益档位(不同 ROM 外放差异大,靠放大 PCM 兜底)
         private val GAIN_STEPS = floatArrayOf(1f, 2f, 3f, 4f)
         private const val KEY_GAIN = "gain_idx"
@@ -119,6 +129,7 @@ class TalkService : Service() {
         private const val AUTO_GAIN_MAX = 4f
         private const val LIMIT_CEILING = 31000f  // 峰值限制器天花板(约 -0.5dBFS)
         const val ACTION_CONNECT = "com.esp32talking.app.CONNECT"
+        const val ACTION_RECONNECT = "com.esp32talking.app.RECONNECT"
         const val EXTRA_URL = "url"
     }
 
@@ -142,6 +153,16 @@ class TalkService : Service() {
 
         /** 群文字消息历史(welcome/切群补发),旧→新 */
         fun onChatHistory(groupId: Int, messages: List<ChatMsg>)
+
+        /**
+         * 采集端实时电平(0.0~1.0),约每 100ms 回调一次,仅在讲话期间。
+         *
+         * 用途:让用户看得见"我的声音到底有没有被采集到"。半双工对讲最容易
+         * 出的问题就是按住说话了、但麦克风没录到(权限被拒/被别的应用占用/
+         * 静音键误触),此前界面完全没有反馈,用户只能靠对端说"听不到"。
+         * 默认空实现,避免已有的监听者被迫改动。
+         */
+        fun onMicLevel(level: Float) {}
     }
 
     inner class LocalBinder : Binder() {
@@ -160,8 +181,8 @@ class TalkService : Service() {
     private var ws: WebSocket? = null
     private var serverUrl: String? = null
     private var userClosed = false
-    private var reconnectScheduled = false
-    private var reconnectRunnable: Runnable? = null
+    private var reconnectAttempt = 0     // 连续重连次数,用于指数退避
+    private var netReceiverRegistered = false
     private var statusText = "未连接"
     private var foreground = false
 
@@ -189,8 +210,13 @@ class TalkService : Service() {
     private var playerThread: Thread? = null
     private val playQueue = ArrayDeque<ByteArray>()
     private val playLock = Object()
+    private var playStarted = false
+    private var framesDropped = 0
     private var gainIdx = 0
     private var autoGain = 1f
+    // 限幅器释放包络与上一帧末尾增益:都用于避免逐帧跳变造成的喘息/拉链噪声
+    private var limiterEnv = 1f
+    private var lastGain = 1f
 
     // ---- 保活锁 ----
     private var wakeLock: PowerManager.WakeLock? = null
@@ -200,11 +226,23 @@ class TalkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        val chan = NotificationChannel(CHANNEL_ID, "对讲机连接", NotificationManager.IMPORTANCE_LOW)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(chan)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "对讲机连接", NotificationManager.IMPORTANCE_LOW)
+        )
+        // 后台文字消息用独立通道(不覆盖常驻连接通知),锁屏也能看到
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_CHAT, "群消息", NotificationManager.IMPORTANCE_DEFAULT)
+        )
         gainIdx = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_GAIN, 0)
             .coerceIn(0, GAIN_STEPS.size - 1)
         startPlayer()
+
+        // 网络状态监听:锁屏后 WiFi 休眠/重关联、路由器重启时立刻接管,
+        // 不必等 15 秒心跳超时 + 指数退避结束。动态注册(7.0+ 静态注册无效)。
+        @Suppress("DEPRECATION")
+        registerReceiver(netReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+        netReceiverRegistered = true
 
         // 自愈:进程被系统杀掉后重启(或服务重建)时,凭保存的地址自动重连
         val saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SERVER, null)
@@ -218,9 +256,13 @@ class TalkService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val url = intent?.getStringExtra(EXTRA_URL)
-        if (intent?.action == ACTION_CONNECT && url != null) {
-            connect(url)
+        when (intent?.action) {
+            ACTION_CONNECT -> intent.getStringExtra(EXTRA_URL)?.let { connect(it) }
+            // AlarmManager 唤醒的定时重连:即使进程刚被杀、Handler 已被冻结也能拉起
+            ACTION_RECONNECT -> {
+                cancelReconnectAlarm()
+                if (!userClosed) serverUrl?.let { connect(it) }
+            }
         }
         return START_STICKY
     }
@@ -230,9 +272,7 @@ class TalkService : Service() {
     /** 用户主动退出:取消重连定时器、彻底断开、停掉前台服务与通知 */
     fun exitApp() {
         userClosed = true
-        reconnectRunnable?.let { ui.removeCallbacks(it) }
-        reconnectRunnable = null
-        reconnectScheduled = false
+        cancelReconnectAlarm()
         stopTalkingInternal()
         ws?.close(1000, "bye")
         ws = null
@@ -260,6 +300,11 @@ class TalkService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         userClosed = true
+        cancelReconnectAlarm()
+        if (netReceiverRegistered) {
+            unregisterReceiver(netReceiver)
+            netReceiverRegistered = false
+        }
         stopTalkingInternal()
         ws?.close(1000, "bye")
         ws = null
@@ -272,6 +317,7 @@ class TalkService : Service() {
 
     fun addListener(l: Listener) {
         listeners.add(l)
+        clearChatNotification()
         // 绑定后立即同步当前状态(例如从划掉的界面重新打开)
         ui.post {
             l.onStatus(statusText)
@@ -316,6 +362,7 @@ class TalkService : Service() {
 
     fun disconnect() {
         userClosed = true
+        cancelReconnectAlarm()
         stopTalkingInternal()
         ws?.close(1000, "bye")
         ws = null
@@ -424,6 +471,8 @@ class TalkService : Service() {
             }
             rec?.let { hello.put("recovery", it) }
             webSocket.send(hello.toString())
+            reconnectAttempt = 0
+            cancelReconnectAlarm()
             setStatus("已连接: $url")
         }
 
@@ -435,36 +484,94 @@ class TalkService : Service() {
                 handleServerText(text)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
+                // 忽略已作废旧连接的迟到回调,否则它会把新连接一起拆掉
+                if (ws !== webSocket) return
                 Log.w(TAG, "连接失败", t)
                 onLinkDown("连接失败: ${t.message}")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) return
                 onLinkDown("已断开")
             }
         })
     }
 
+    /**
+     * 连接中断(含短暂 WiFi 抖动、服务器重启)。
+     *
+     * 关键:这里**不能**释放前台服务与 CPU/WiFi 锁。原先一断线就停前台、放锁,
+     * 再用 ui.postDelayed 等 1~30 秒重连;屏幕关闭后 CPU 立即休眠,Handler
+     * 定时不会唤醒设备,结果是"灭屏久了就永久离线,亮屏打开 App 才恢复"。
+     * 现在断线期间继续保持前台 + 锁,并用 AlarmManager(WAKEUP)定时重连,
+     * 即使进程被杀也能拉起。
+     */
     private fun onLinkDown(msg: String) {
+        val old = ws
         ws = null
         stopTalkingInternal()
-        releaseLocks()
-        stopForegroundAndNotification()
+        old?.close(1000, "link down")
         ui.post {
             updateGroups(emptyList(), null)
             if (!userClosed) {
-                setStatus("$msg,5 秒后重连")
-                if (!reconnectScheduled) {
-                    reconnectScheduled = true
-                    reconnectRunnable = Runnable {
-                        reconnectScheduled = false
-                        serverUrl?.let { connect(it) }
-                    }
-                    ui.postDelayed(reconnectRunnable!!, 5000)
-                }
+                // 指数退避 + 随机抖动:避免服务器重启后的重连风暴。
+                // 1s→2s→4s→8s… 封顶 30s,叠加 0~30% 抖动错开。
+                val base = (1000L shl reconnectAttempt.coerceAtMost(5)).coerceAtMost(30000L)
+                val jitter = (base * 0.3 * Math.random()).toLong()
+                val delay = base + jitter
+                setStatus("$msg,${delay / 1000} 秒后重连")
+                scheduleReconnect(delay)
+                if (reconnectAttempt < 6) reconnectAttempt++
             } else {
                 setStatus("未连接")
+            }
+        }
+    }
+
+    /** AlarmManager 唤醒式定时重连:Doze/锁屏/进程被杀后仍能触发 */
+    private fun scheduleReconnect(delay: Long) {
+        cancelReconnectAlarm()
+        val pi = PendingIntent.getService(
+            this, 2,
+            Intent(this, TalkService::class.java).setAction(ACTION_RECONNECT),
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val am = getSystemService(ALARM_SERVICE) as android.app.AlarmManager
+        am.setExactAndAllowWhileIdle(
+            android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            android.os.SystemClock.elapsedRealtime() + delay,
+            pi
+        )
+    }
+
+    /** 幂等取消:不用内存标志,进程重启后仍能清掉遗留的闹钟 */
+    private fun cancelReconnectAlarm() {
+        val pi = PendingIntent.getService(
+            this, 2,
+            Intent(this, TalkService::class.java).setAction(ACTION_RECONNECT),
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE
+        ) ?: return
+        val am = getSystemService(ALARM_SERVICE) as android.app.AlarmManager
+        am.cancel(pi)
+    }
+
+    /** 网络恢复时立即重连,不等指数退避剩余时间;网络丢失时立刻拆旧 socket */
+    private val netReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (userClosed) return
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val net = cm.activeNetwork
+            // 只判 INTERNET,不判 VALIDATED:局域网服务器在无外网时 VALIDATED 仍为 false
+            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+            val online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            Log.d(TAG, "network changed: online=$online, wsAlive=${ws != null}")
+            if (!online) {
+                if (ws != null) onLinkDown("网络断开")
+            } else if (ws == null) {
+                reconnectAttempt = 0
+                cancelReconnectAlarm()
+                serverUrl?.let { connect(it) }
             }
         }
     }
@@ -559,9 +666,10 @@ class TalkService : Service() {
             }
             "chat" -> {
                 val from = obj.optString("from_name", "")
-                val text = obj.optString("text", "")
+                val msgText = obj.optString("text", "")
                 val ts = obj.optString("ts", "")
-                listeners.forEach { it.onChat(from, text, ts) }
+                if (listeners.isEmpty()) notifyChat("esp32talking 群消息", "$from: $msgText")
+                listeners.forEach { it.onChat(from, msgText, ts) }
             }
             "chat_history" -> {
                 val gid = obj.optInt("group_id")
@@ -575,6 +683,14 @@ class TalkService : Service() {
                             m.optString("text", ""),
                             m.optString("ts", "")
                         )
+                    )
+                }
+                // 重连后补发离线消息:界面没打开时用一条汇总通知告诉用户
+                if (listeners.isEmpty() && list.isNotEmpty()) {
+                    val last = list.last()
+                    notifyChat(
+                        "esp32talking 群消息",
+                        "${list.size} 条离线消息 · ${last.fromName}: ${last.text}"
                     )
                 }
                 listeners.forEach { it.onChatHistory(gid, list) }
@@ -618,8 +734,13 @@ class TalkService : Service() {
     }
 
     private fun beginRecording() {
-        // 半双工:开始讲话时丢弃待播放内容
-        synchronized(playLock) { playQueue.clear() }
+        // 半双工:开始讲话时丢弃待播放内容,并重置预填充状态,
+        // 否则松开后 resume 会直接从旧的"已开播"状态继续,第一帧依旧断续
+        synchronized(playLock) {
+            playQueue.clear()
+            playStarted = false
+            lastGain = 1f
+        }
         talking.set(true)
         listeners.forEach { it.onTalkingChanged(true) }
 
@@ -666,9 +787,24 @@ class TalkService : Service() {
             val shortBuf = ShortArray(FRAME_SAMPLES)
             val pcmBytes = ByteArray(FRAME_BYTES)
             val adpcmOut = ByteArray(Adpcm.ADPCM_BYTES)
+            // 电平上报节流:50 帧/秒全报会让 UI 线程反复重绘,每 5 帧(~100ms)报一次就够
+            var levelTick = 0
+            var peak = 0
             while (talking.get()) {
                 val n = rec.read(shortBuf, 0, FRAME_SAMPLES)
                 if (n <= 0) continue
+                // 统计本帧峰值(绝对值),用于 UI 电平条
+                for (i in 0 until n) {
+                    val v = shortBuf[i].toInt()
+                    val a = if (v < 0) -v else v
+                    if (a > peak) peak = a
+                }
+                if (++levelTick >= 5) {
+                    val lv = (peak / 32768f).coerceIn(0f, 1f)
+                    listeners.forEach { it.onMicLevel(lv) }
+                    levelTick = 0
+                    peak = 0
+                }
                 if (n == FRAME_SAMPLES) {
                     // M3:IMA ADPCM 压缩后上行(164 字节),服务器原样转发
                     Adpcm.encode(shortBuf, encState, adpcmOut)
@@ -738,50 +874,78 @@ class TalkService : Service() {
     fun gainLabel(): String = "音量x${GAIN_STEPS[gainIdx].toInt()}"
 
     /**
-     * 接收端自动响度 + 手动增益 + 峰值限制器:
-     * 1) 按帧 RMS 缓慢调整 autoGain(抬升慢防止把间隙噪声抬起来,压低快防炸);
-     * 2) 最终增益 = 手动档位 × 自动增益,再做峰值限制器——
-     *    无论手动开到几档都不会削波爆音。
+     * 接收端自动响度 + 手动增益 + 逐样本平滑限幅。
+     *
+     * 老实现的问题(听感上就是"声音一抽一抽的"):
+     *  1) 限幅器按整帧生效——遇到爆破音就把整帧增益压到很低,下一帧又弹回,
+     *     形成 50Hz 的喘息(pumping),而且尖峰所在的那一帧整帧变哑;
+     *  2) 整帧统一乘一个增益,相邻帧差多少就跳多少,产生拉链噪声。
+     *
+     * 现在:
+     *  - 限幅按"每个样本"计算允许增益,只压住尖峰本身,不牵连整帧;
+     *  - 限幅包络快攻慢放(攻击 0.5 / 释放 0.0015,约 300ms 恢复);
+     *  - 增益逐样本平滑跟随,帧边界连续;
+     *  - RMS 低于门限时不抬增益,避免把底噪放大成"嘶嘶"声。
      */
     private fun applyGain(chunk: ByteArray) {
         var sum = 0.0
-        var peak = 1
         var i = 0
         while (i < chunk.size) {
             val lo = chunk[i].toInt() and 0xFF
             val hi = chunk[i + 1].toInt()
             val s = (hi shl 8) or lo
             sum += (s * s).toDouble()
-            val a = if (s < 0) -s else s
-            if (a > peak) peak = a
             i += 2
         }
         val n = (chunk.size / 2).coerceAtLeast(1)
         val rms = kotlin.math.sqrt(sum / n).toFloat()
+
+        // 自动响度:只在有语音时抬升,抬得慢(0.03)以防把间隙噪声带起来;
+        // 压得快(0.45)以防突然的大声炸耳。
         if (rms > RMS_FLOOR) {
             val desired = (TARGET_RMS / rms).coerceIn(AUTO_GAIN_MIN, AUTO_GAIN_MAX)
             autoGain = if (desired > autoGain) {
-                autoGain + (desired - autoGain) * 0.04f
+                autoGain + (desired - autoGain) * 0.03f
             } else {
                 autoGain + (desired - autoGain) * 0.45f
             }
         }
-        val limiterGain = LIMIT_CEILING / peak
-        val g = kotlin.math.min(GAIN_STEPS[gainIdx] * autoGain, limiterGain)
-        if (g <= 0.99f || g >= 1.01f) {
-            var j = 0
-            while (j < chunk.size) {
-                val lo = chunk[j].toInt() and 0xFF
-                val hi = chunk[j + 1].toInt()
-                var sample = ((hi shl 8) or lo) * g
-                if (sample > 32767f) sample = 32767f
-                if (sample < -32768f) sample = -32768f
-                val s = sample.toInt()
-                chunk[j] = (s and 0xFF).toByte()
-                chunk[j + 1] = ((s shr 8) and 0xFF).toByte()
-                j += 2
-            }
+
+        val wantGain = GAIN_STEPS[gainIdx] * autoGain
+
+        // 逐样本限幅:爆破音的尖峰往往只占帧首几个样本,按帧整体压增益会把
+        // 整帧都压哑(听感是"字被吞掉")。
+        //
+        // 关键点:包络本身有惯性,只靠包络一定会漏掉最快的尖峰(实测会留下
+        // 硬削波样本 = 破音)。因此这里做两层:
+        //   1) 包络负责"平滑过渡",快攻(0.7)慢放(0.0015,约 300ms);
+        //   2) 每个样本再按 LIMIT_CEILING 做一次硬钳位兜底,保证绝不越界。
+        // 硬钳位只在包络来不及跟上的个位数样本上生效,不构成可闻失真。
+        var env = limiterEnv
+        var g = lastGain
+        var j = 0
+        while (j < chunk.size) {
+            val lo = chunk[j].toInt() and 0xFF
+            val hi = chunk[j + 1].toInt()
+            val raw = (hi shl 8) or lo
+            val mag = if (raw < 0) -raw else raw
+            val allow = if (mag > 0 && mag * wantGain > LIMIT_CEILING) {
+                LIMIT_CEILING.toFloat() / (mag * wantGain)
+            } else 1f
+            env = if (allow < env) env + (allow - env) * 0.7f else env + (allow - env) * 0.0015f
+            // 增益平滑跟随,避免突变产生拉链噪声
+            g += (wantGain * env - g) * 0.5f
+            var sample = raw * g
+            // 兜底硬钳位:包络来不及跟上的极短尖峰由这里保证不破音
+            if (sample > LIMIT_CEILING) sample = LIMIT_CEILING
+            if (sample < -LIMIT_CEILING) sample = -LIMIT_CEILING
+            val s = sample.toInt()
+            chunk[j] = (s and 0xFF).toByte()
+            chunk[j + 1] = ((s shr 8) and 0xFF).toByte()
+            j += 2
         }
+        limiterEnv = env
+        lastGain = g
     }
 
     private fun startPlayer() {
@@ -815,10 +979,22 @@ class TalkService : Service() {
             val decodedBytes = ByteArray(Adpcm.FRAME_BYTES)
             while (!Thread.currentThread().isInterrupted) {
                 val chunk: ByteArray? = synchronized(playLock) {
-                    if (talking.get() || playQueue.isEmpty()) null else playQueue.removeFirst()
+                    // 半双工:自己说话时不播对端缓冲,否则会拾音形成回环。
+                    // 预填充:队列攒够 PRE_FILL_FRAMES 再开播,吸收网络抖动,
+                    // 避免"来一帧播一帧"导致的断续(这是老实现的主要断续来源)。
+                    val ready = if (!playStarted) {
+                        if (playQueue.size >= PRE_FILL_FRAMES) {
+                            playStarted = true
+                            true
+                        } else false
+                    } else true
+                    if (talking.get() || playQueue.isEmpty() || !ready) null
+                    else playQueue.removeFirst()
                 }
                 if (chunk == null) {
-                    Thread.sleep(10)
+                    // 队列被清空说明刚结束一轮播放,下次重新预填充
+                    synchronized(playLock) { if (playQueue.isEmpty()) playStarted = false }
+                    Thread.sleep(5)
                     continue
                 }
                 val pcm: ByteArray? = when (chunk.size) {
@@ -845,8 +1021,13 @@ class TalkService : Service() {
 
     private fun enqueuePlay(data: ByteArray) {
         synchronized(playLock) {
+            // 水位控制:超过 500ms(25 帧)说明播放端跟不上,立刻丢最旧帧把延迟压回去。
+            // 老实现上限 150 帧(3 秒)且"满了才丢",等于允许延迟累积到 3 秒才回落,
+            // 体感就是"越说越慢、越说越延迟"。现在维持在 500ms 以内,
+            // 网络抖动由"预填充 3 帧"吸收,而不是靠加大缓冲。
             if (playQueue.size >= MAX_QUEUE_FRAMES) {
-                playQueue.removeFirst()  // 满则丢最旧
+                while (playQueue.size >= MAX_QUEUE_FRAMES) playQueue.removeFirst()
+                framesDropped += 1
             }
             playQueue.addLast(data)
         }
@@ -919,6 +1100,32 @@ class TalkService : Service() {
         if (foreground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             foreground = false
+        }
+    }
+
+    /** 界面未打开时收到消息的通知:用独立 ID,不会顶掉常驻连接通知 */
+    private fun notifyChat(title: String, body: String) {
+        val pi = PendingIntent.getActivity(
+            this, 3, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = Notification.Builder(this, CHANNEL_CHAT)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID_CHAT, n)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clearChatNotification() {
+        try {
+            getSystemService(NotificationManager::class.java).cancel(NOTIF_ID_CHAT)
+        } catch (_: Exception) {
         }
     }
 

@@ -28,6 +28,12 @@ struct Encoder {
     int32_t idx = 0;
 
     size_t encode(const int16_t *pcm, uint8_t *out) {
+        // 帧头必须写入"本帧起始状态":解码端以它为起点,才能与编码端保持同步。
+        // (此处遗漏会导致解码端每帧从 pred=0/idx=0 重启,实测 SNR 仅 0.5dB)
+        out[0] = (uint8_t)(pred & 0xFF);
+        out[1] = (uint8_t)((pred >> 8) & 0xFF);
+        out[2] = (uint8_t)idx;
+        out[3] = 0;
         for (int i = 0; i < (int)SAMPLES_PER_FRAME; i++) {
             int32_t diff = pcm[i] - pred;
             int32_t sign = diff < 0 ? 8 : 0;

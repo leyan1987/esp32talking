@@ -163,6 +163,43 @@
             android:text="发送" />
     </LinearLayout>
 
+    <!-- 采集电平条:只在讲话时显示,回答"我的声音到底有没有被采集到"。
+         半双工对讲最常见的问题就是按住说话了但麦克风没录到(权限/被占用/静音键),
+         以前界面没有任何反馈,只能靠对端说"听不到"才发现。 -->
+    <LinearLayout
+        android:id="@+id/llLevel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="麦克风"
+            android:textSize="12sp" />
+
+        <ProgressBar
+            android:id="@+id/pbLevel"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="0dp"
+            android:layout_height="10dp"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:max="100"
+            android:progress="0" />
+
+        <TextView
+            android:id="@+id/tvLevelPct"
+            android:layout_width="46dp"
+            android:layout_height="wrap_content"
+            android:gravity="end"
+            android:text="0%"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <Button
         android:id="@+id/btnPtt"
         android:layout_width="match_parent"

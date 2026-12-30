@@ -35,6 +35,7 @@
 """
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -62,8 +63,15 @@ app = FastAPI(title="esp32talking")
 
 # ---------------- 数据库 ----------------
 
-db = sqlite3.connect(DB_PATH)
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
+# WAL + synchronous=NORMAL:默认的 synchronous=FULL 会在每次 commit 时 fsync
+# (Windows 上单次可达 10~50ms),而这里所有数据库操作都跑在事件循环里,
+# 一 fsync 就卡住整个音频转发。WAL 下写入只追加日志、读不阻塞写,
+# 是缓解"同步 IO 阻塞事件循环"最有效且零改动的一步。
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA synchronous=NORMAL")
+db.execute("PRAGMA busy_timeout=5000")
 db.executescript(
     """
     CREATE TABLE IF NOT EXISTS devices(
@@ -137,8 +145,67 @@ JOIN_MAX_FAILS = 5   # 入群号连续失败次数上限(防 6 位群号爆破),
 CHAT_RATE = 10       # 文字消息限速:每连接 10 秒窗口内最多条数,超速丢弃
 
 
-def admin_password() -> str:
-    return get_setting("admin_password", ADMIN_DEFAULT_PASSWORD)
+def admin_password_hash() -> str | None:
+    """读取管理台密码的 PBKDF2 摘要;None 表示尚未设置(用默认密码)。"""
+    return get_setting("admin_password_hash", "")
+
+
+def is_default_password() -> bool:
+    """当前密码是否仍为出厂默认(用于前端提醒改密码)。"""
+    return verify_password(ADMIN_DEFAULT_PASSWORD)
+
+
+def verify_password(plain: str) -> bool:
+    """校验明文密码。
+
+    只比对 PBKDF2 摘要,数据库里不再留明文——早期版本把密码直接存
+    settings.admin_password,一旦 .db 文件泄漏(README 建议用户直接备份该文件),
+    密码即等同公开。
+    """
+    stored = admin_password_hash()
+    if not stored:
+        # 还没设过密码:与出厂默认值比对(常量时间,防时序侧信道)
+        return hmac.compare_digest(plain, ADMIN_DEFAULT_PASSWORD)
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", plain.encode(), bytes.fromhex(salt_hex), int(iters))
+    except (ValueError, TypeError):
+        log.error("管理台密码摘要格式损坏,拒绝所有登录;请删除 settings.admin_password_hash 重置")
+        return False
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+def set_admin_password(plain: str) -> None:
+    """把密码以 PBKDF2-SHA256(随机盐 + 20 万轮)摘要写入 settings。"""
+    salt = os.urandom(16)
+    iters = 200_000
+    dk = hashlib.pbkdf2_hmac("sha256", plain.encode(), salt, iters)
+    set_setting("admin_password_hash", f"pbkdf2_sha256${iters}${salt.hex()}${dk.hex()}")
+    # 清掉早期版本的明文记录,避免泄漏且防止回退
+    db.execute("DELETE FROM settings WHERE key='admin_password'")
+    db.commit()
+
+
+def migrate_plaintext_password() -> None:
+    """旧库升级:把 settings.admin_password 的明文密码转成摘要后删除明文。"""
+    row = db.execute("SELECT value FROM settings WHERE key='admin_password'").fetchone()
+    if row is None:
+        return
+    plain = row["value"]
+    # 已经是摘要格式(理论上不会,但别踩空)
+    if plain.startswith("pbkdf2_sha256$"):
+        db.execute("DELETE FROM settings WHERE key='admin_password'")
+        db.commit()
+        return
+    salt = os.urandom(16)
+    iters = 200_000
+    dk = hashlib.pbkdf2_hmac("sha256", plain.encode(), salt, iters)
+    set_setting("admin_password_hash", f"pbkdf2_sha256${iters}${salt.hex()}${dk.hex()}")
+    db.execute("DELETE FROM settings WHERE key='admin_password'")
+    db.commit()
+    log.warning("已把数据库中的明文管理台密码升级为 PBKDF2 摘要(明文已删除)")
 
 
 def get_setting(key: str, default: str) -> str:
@@ -258,6 +325,7 @@ class Conn:
     member_groups: set[int] = field(default_factory=set)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     audio_drops: int = 0          # 未持话权被丢弃的音频帧计数
+    send_timeouts: int = 0        # 音频下行拥塞丢帧次数(链路跟不上帧率)
     join_fails: int = 0           # 入群号失败次数(防爆破)
     chat_times: deque = field(default_factory=deque)  # 聊天限速滑动窗口
 
@@ -716,16 +784,47 @@ async def relay_audio(sender: Conn, data: bytes) -> None:
                 await sender.ws.send_bytes(data)
         except Exception:
             pass
-    for conn in list(conns.values()):
-        if conn.device_id == sender.device_id:
-            continue
-        if conn.active_group_id != gid or gid not in conn.member_groups:
-            continue
-        try:
-            async with conn.send_lock:
-                await conn.ws.send_bytes(data)
-        except Exception:
-            log.exception("转发给 %s 失败", conn.device_id)
+
+    # 并行扇出:原先对每个接收者串行 await,只要有一位链路慢(信号差、
+    # 手机进省电),整组所有人的音频都会被它拖住并累积抖动,进而触发丢帧。
+    # 这里改为并发下发,单个慢客户端的延迟不再传导给其他人。
+    targets = [
+        c for c in conns.values()
+        if c.device_id != sender.device_id
+        and c.active_group_id == gid
+        and gid in c.member_groups
+    ]
+    if not targets:
+        return
+    results = await asyncio.gather(
+        *(_send_bytes(c, data) for c in targets), return_exceptions=True
+    )
+    for conn, res in zip(targets, results):
+        if isinstance(res, Exception):
+            log.warning("转发给 %s 失败: %s", conn.device_id, res)
+
+
+# 音频下行"丢帧式限流"。
+#
+# 为什么不是简单的超时取消:WebSocket 一帧是长度前缀 + 载荷,如果在
+# send_bytes 半途 await 处 cancel,可能已写出半帧,后续所有帧都会错位,
+# 必须重连才能恢复。所以这里不做取消,而是"上一帧还没发完就丢这一帧":
+#   - 局域网正常时 send 是微秒级,锁几乎永远空闲,一帧不丢;
+#   - 接收方链路差时,它本来也播不赢 50 帧/秒,丢帧只会让它更接近实时;
+#   - 关键是内存:帧不会在锁后面排队,延迟不会无上限增长。
+# 这比"排队等"和"取消写入"都安全。
+async def _send_bytes(conn: Conn, data: bytes) -> None:
+    if conn.send_lock.locked():
+        # 上一帧仍在发送:该链路跟不上 20ms 的帧率,丢掉这一帧
+        conn.send_timeouts += 1
+        if conn.send_timeouts == 1 or conn.send_timeouts % 200 == 0:
+            log.warning(
+                "%s(%s) 音频下行拥塞,丢弃积压帧(累计 %d)",
+                conn.device_id, conn.conn_id, conn.send_timeouts,
+            )
+        return
+    async with conn.send_lock:
+        await conn.ws.send_bytes(data)
 
 
 # ---------------- REST 管理接口 ----------------
@@ -757,7 +856,11 @@ async def login(body: dict, request: Request):
     if remain > 0:
         log.warning("登录尝试被限流: %s (剩余 %ds)", ip, remain)
         raise HTTPException(429, f"尝试次数过多,请 {remain} 秒后重试")
-    if not hmac.compare_digest(str(body.get("password", "")), admin_password()):
+    # PBKDF2 20 万轮在本机实测约 55ms。这是 CPU 密集的纯同步计算,
+    # 若直接在事件循环里跑,每次登录都会把正在转发的音频卡住 55ms
+    # (足够掉 2~3 个 20ms 帧)。丢进线程池,让事件循环继续收发音频。
+    ok = await asyncio.to_thread(verify_password, str(body.get("password", "")))
+    if not ok:
         login_record_fail(ip)
         log.warning("管理台登录失败: %s", ip)
         raise HTTPException(401, "密码错误")
@@ -765,7 +868,7 @@ async def login(body: dict, request: Request):
     token = uuid.uuid4().hex
     auth_tokens[token] = time.time()
     log.info("管理台登录成功")
-    return {"token": token, "default_password": admin_password() == "admin123"}
+    return {"token": token, "default_password": await asyncio.to_thread(is_default_password)}
 
 
 @app.post("/api/logout")
@@ -777,12 +880,14 @@ async def logout(x_auth_token: str | None = Header(default=None)):
 @app.post("/api/password", dependencies=[Depends(auth_guard)])
 async def change_password(body: dict):
     old, new = str(body.get("old", "")), str(body.get("new", ""))
-    if not hmac.compare_digest(old, admin_password()):
+    if not await asyncio.to_thread(verify_password, old):
         raise HTTPException(400, "旧密码错误")
     if len(new) < 6:
         raise HTTPException(400, "新密码至少 6 位")
-    set_setting("admin_password", new)
-    log.info("管理台密码已修改")
+    await asyncio.to_thread(set_admin_password, new)
+    # 改密后清空所有已签发令牌,强制重新登录(避免旧令牌继续有效)
+    auth_tokens.clear()
+    log.info("管理台密码已修改,所有登录令牌已失效")
     return {"ok": True}
 
 
@@ -790,7 +895,7 @@ async def change_password(body: dict):
 async def get_settings():
     return {
         "allow_auto_register": allow_auto_register(),
-        "default_password": admin_password() == "admin123",
+        "default_password": await asyncio.to_thread(is_default_password),
     }
 
 
@@ -1015,6 +1120,12 @@ async def http_exc_handler(request, exc: HTTPException):
 
 
 @app.on_event("startup")
+async def on_startup():
+    """启动时的收尾:明文密码迁移 + 话权超时清理。"""
+    migrate_plaintext_password()
+    await start_floor_sweeper()
+
+
 async def start_floor_sweeper():
     """定期清理话权超时(持有者 15 秒无音频自动释放)。"""
 

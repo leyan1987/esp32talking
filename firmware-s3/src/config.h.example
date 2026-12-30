@@ -27,8 +27,13 @@
 #define USE_ADPCM      1   // 1=IMA ADPCM(164字节/帧) 0=裸 PCM(640字节/帧)
 
 // ES8311 采集增益寄存器值:0x01=0dB 0x02=6dB 0x03=12dB 0x04=18dB
-// 0x05=24dB 0x06=30dB 0x07=36dB 0x08=42dB(默认 18dB,过大易爆音)
-#define CODEC_MIC_GAIN_REG  0x04
+// 0x05=24dB 0x06=30dB 0x07=36dB 0x08=42dB
+//
+// 原默认 0x04(18dB) 会削波:板载硅麦灵敏度约 -26dBFS@94dBSPL,近距离大声说话
+// (~114dBSPL)时 ADC 输入已接近 -6dBFS,再加 18dB 就是 +12dBFS,直接爆音。
+// 改为 6dB 留出余量:近距离仍不会削波,远讲音量偏小时靠接收端自动响度补足。
+// 若你的使用场景普遍距离较远,可改 0x03(12dB);若发现仍有破音,退回 0x02。
+#define CODEC_MIC_GAIN_REG  0x02
 // ES8311 播放音量 0~100(内部对数映射到寄存器)
 #define CODEC_DAC_VOLUME    75
 

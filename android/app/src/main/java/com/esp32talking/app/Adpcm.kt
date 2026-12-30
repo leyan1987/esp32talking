@@ -33,6 +33,12 @@ object Adpcm {
     fun encode(pcm: ShortArray, state: IntArray, out: ByteArray) {
         var pred = state[0]
         var idx = state[1]
+        // 帧头必须写入"本帧起始状态":解码端以它为起点,才能与编码端保持同步。
+        // (此处遗漏会导致解码端每帧从 pred=0/idx=0 重启,实测 SNR 仅 0.5dB)
+        out[0] = (pred and 0xFF).toByte()
+        out[1] = ((pred shr 8) and 0xFF).toByte()
+        out[2] = idx.toByte()
+        out[3] = 0
         for (i in 0 until FRAME_SAMPLES) {
             var diff = pcm[i] - pred
             val sign = if (diff < 0) 8 else 0

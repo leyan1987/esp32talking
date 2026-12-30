@@ -23,6 +23,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -68,6 +69,9 @@ class MainActivity : Activity() {
     private lateinit var btnJoinGroup: Button
     private lateinit var btnRenameGroup: Button
     private lateinit var btnMembers: Button
+    private lateinit var llLevel: LinearLayout
+    private lateinit var pbLevel: ProgressBar
+    private lateinit var tvLevelPct: TextView
 
     private val ui = Handler(Looper.getMainLooper())
 
@@ -90,6 +94,14 @@ class MainActivity : Activity() {
         override fun onStatus(status: String) = runOnUiThread {
             tvStatus.text = status
             btnConnect.text = if (svc?.isConnected() == true) "断开" else "连接服务器"
+            // 状态文本着色:一眼分辨"能用 / 正在连 / 掉线",而不是每次都读一遍文字。
+            // 重连倒计时属于"正在恢复",用橙色而不是红色——红色留给真正需要用户动手的状态。
+            val color = when {
+                status.startsWith("已连接") -> 0xFF2E7D32.toInt()   // 绿
+                status.contains("重连") || status.startsWith("连接中") -> 0xFFEF6C00.toInt() // 橙
+                else -> 0xFFC62828.toInt()                          // 红:未连接
+            }
+            tvStatus.setTextColor(color)
         }
 
         override fun onDeviceInfo(name: String) = runOnUiThread {
@@ -139,6 +151,16 @@ class MainActivity : Activity() {
                 addChatLine("${m.fromName}: ${m.text}", m.ts)
             }
         }
+
+        override fun onMicLevel(level: Float) = runOnUiThread {
+            if (!talkingNow) return@runOnUiThread
+            // 电平做一次"抬低补高"的整形:低于 2% 视作底噪归零,
+            // 再开平方让说话时的变化在条上更明显(线性下 0~30% 几乎看不出差别)
+            val shaped = if (level < 0.02f) 0f else Math.sqrt(level.toDouble()).toFloat()
+            val pct = (shaped * 100).toInt().coerceIn(0, 100)
+            pbLevel.progress = pct
+            tvLevelPct.text = "$pct%"
+        }
     }
 
     private val conn = object : ServiceConnection {
@@ -175,6 +197,9 @@ class MainActivity : Activity() {
         btnJoinGroup = findViewById(R.id.btnJoinGroup)
         btnRenameGroup = findViewById(R.id.btnRenameGroup)
         btnMembers = findViewById(R.id.btnMembers)
+        llLevel = findViewById(R.id.llLevel)
+        pbLevel = findViewById(R.id.pbLevel)
+        tvLevelPct = findViewById(R.id.tvLevelPct)
 
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         etServer.setText(prefs.getString(KEY_SERVER, DEFAULT_SERVER))
@@ -365,12 +390,36 @@ class MainActivity : Activity() {
         spinnerBusy = false
     }
 
-    /** PTT 按钮文案:由"我在讲话 / 他人持话权 / 空闲"三种状态驱动 */
+    /** PTT 按钮文案与配色:由"我在讲话 / 他人持话权 / 空闲"三种状态驱动 */
     private fun updatePttButton() {
         btnPtt.text = when {
             talkingNow -> "正在讲话…"
             floorHolder != null && floorHolder != myName -> "等候:$floorHolder 讲话中"
             else -> "按住 说话"
+        }
+        // 配色跟随状态:说话=绿(我和对端都在正常工作)、被占=灰(现在按没用)、
+        // 空闲=品牌蓝。只改 backgroundTint 不动主题,风险低但反馈明确。
+        val tint = when {
+            talkingNow -> 0xFF2E7D32.toInt()                       // 深绿
+            floorHolder != null && floorHolder != myName -> 0xFF9E9E9E.toInt()  // 灰:话权被占
+            else -> 0xFF3F51B5.toInt()                             // 靛蓝(默认)
+        }
+        // 按下态略微压暗,手指一落下去就有触觉上的视觉确认,不必等服务器授权
+        val pressed = when {
+            talkingNow -> 0xFF1B5E20.toInt()
+            floorHolder != null && floorHolder != myName -> 0xFF757575.toInt()
+            else -> 0xFF303F9F.toInt()
+        }
+        btnPtt.backgroundTintList = android.content.res.ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf()),
+            intArrayOf(pressed, tint)
+        )
+
+        // 电平条只在"我真的在采集"时显示,其余状态隐藏,避免误读
+        llLevel.visibility = if (talkingNow) View.VISIBLE else View.GONE
+        if (!talkingNow) {
+            pbLevel.progress = 0
+            tvLevelPct.text = "0%"
         }
     }
 
