@@ -54,3 +54,4 @@ android/.idea/
 android/captures/
 *.apk
 *.apk.idsig
+dist/
