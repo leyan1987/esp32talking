@@ -24,7 +24,6 @@
 #define FRAME_MS       20
 #define FRAME_SAMPLES  (SAMPLE_RATE * FRAME_MS / 1000)  // 320
 #define FRAME_BYTES    (FRAME_SAMPLES * 2)              // 640 PCM16
-#define USE_ADPCM      1   // 1=IMA ADPCM(164字节/帧) 0=裸 PCM(640字节/帧)
 
 // ES8311 采集增益寄存器值:0x01=0dB 0x02=6dB 0x03=12dB 0x04=18dB
 // 0x05=24dB 0x06=30dB 0x07=36dB 0x08=42dB

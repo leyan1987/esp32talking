@@ -192,10 +192,8 @@ static void spkInit() {
 }
 
 // ---------- 采集 / 播放 ----------
-#if USE_ADPCM
-static uint8_t adpcmFrame[adpcm::ENCODED_BYTES];
+static uint8_t adpcmFrame[adpcm::ADPCM_FRAME_BYTES];
 static adpcm::Encoder enc;
-#endif
 static int32_t micRaw[FRAME_SAMPLES];
 static int16_t pcmFrame[FRAME_SAMPLES];
 static int16_t playPcm[FRAME_SAMPLES];
@@ -235,13 +233,10 @@ static void speakerFeed() {
     size_t n = ringPop(playBuf, sizeof(playBuf));
     if (n == 0) return;
     size_t written = 0;
-    if (n == adpcm::ENCODED_BYTES) {
+    if (n == adpcm::ADPCM_FRAME_BYTES) {
         // ADPCM 帧 -> 直接解码到 playPcm 送 I2S,省掉一次 640B memcpy
         adpcm::decode(playBuf, playPcm);
         i2s_write(I2S_NUM_1, playPcm, FRAME_BYTES, &written, portMAX_DELAY);
-    } else if (n == FRAME_BYTES) {
-        // 裸 PCM(兼容旧客户端)
-        i2s_write(I2S_NUM_1, playBuf, FRAME_BYTES, &written, portMAX_DELAY);
     }
 }
 
@@ -464,12 +459,8 @@ void loop() {
     if (pttState == PTT_HOLDING) {
         size_t n = micReadFrame();  // -> pcmFrame,n = FRAME_BYTES
         if (wsOk && n > 0) {
-#if USE_ADPCM
             size_t m = enc.encode(pcmFrame, adpcmFrame);
             ws.sendBIN(adpcmFrame, m);
-#else
-            ws.sendBIN((uint8_t *)pcmFrame, n);
-#endif
         }
     } else {
         speakerFeed();

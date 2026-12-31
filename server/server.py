@@ -56,7 +56,6 @@ log = logging.getLogger("esp32talking")
 
 DB_PATH = Path(__file__).parent / "esp32talking.db"
 ADMIN_HTML = Path(__file__).parent / "static" / "admin.html"
-ECHO_TO_SENDER = os.environ.get("ESP32TALKING_ECHO", "0") == "1"
 FLOOR_TIMEOUT = float(os.environ.get("ESP32TALKING_FLOOR_TIMEOUT", "15"))  # 秒,无音频自动释放
 
 app = FastAPI(title="esp32talking")
@@ -778,12 +777,6 @@ async def relay_audio(sender: Conn, data: bytes) -> None:
             )
         return
     f["last_audio"] = time.time()
-    if ECHO_TO_SENDER:
-        try:
-            async with sender.send_lock:
-                await sender.ws.send_bytes(data)
-        except Exception:
-            pass
 
     # 并行扇出:原先对每个接收者串行 await,只要有一位链路慢(信号差、
     # 手机进省电),整组所有人的音频都会被它拖住并累积抖动,进而触发丢帧。

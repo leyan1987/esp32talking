@@ -1,16 +1,16 @@
 #pragma once
 #include <Arduino.h>
 
-// IMA ADPCM 编解码(经典 ESP32 版)
+// IMA ADPCM 编解码(与安卓端 Adpcm.kt、经典 ESP32 固件位格式完全一致)
 // 帧格式:4 字节状态头(int16 预测样本 + uint8 步长索引 + uint8 保留)
 //        + 每样本半字节(偶数样本在高 4 位) -> 320 样本 = 164 字节
 // 状态随帧头携带,解码不依赖历史帧,丢一帧不影响后续音频。
-// 依赖 config.h 的 FRAME_SAMPLES / FRAME_BYTES 宏;与安卓端 Adpcm.kt 位格式一致。
 
 namespace adpcm {
 
-#if USE_ADPCM
-constexpr size_t ENCODED_BYTES = 4 + FRAME_SAMPLES / 2;  // 164
+constexpr size_t SAMPLES_PER_FRAME = 320;              // 20ms @16kHz
+constexpr size_t PCM_FRAME_BYTES = SAMPLES_PER_FRAME * 2;    // 640
+constexpr size_t ADPCM_FRAME_BYTES = 4 + SAMPLES_PER_FRAME / 2;  // 164
 
 static const uint16_t stepTab[89] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
@@ -35,7 +35,7 @@ struct Encoder {
         out[2] = (uint8_t)idx;
         out[3] = 0;
         // 按字节成对处理两个样本,消除逐样本的 i%2 / i/2 除法(Xtensa 无硬件除法)
-        for (int p = 0; p < (int)FRAME_SAMPLES / 2; p++) {
+        for (int p = 0; p < (int)SAMPLES_PER_FRAME / 2; p++) {
             uint8_t hi = 0;
             for (int half = 0; half < 2; half++) {
                 int32_t diff = pcm[p * 2 + half] - pred;
@@ -61,7 +61,7 @@ struct Encoder {
                 else out[4 + p] = (uint8_t)(hi | nib);
             }
         }
-        return ENCODED_BYTES;
+        return ADPCM_FRAME_BYTES;
     }
 
     void reset() {
@@ -70,14 +70,17 @@ struct Encoder {
     }
 };
 
-// 解码 164 字节 -> 320 样本(状态取自帧头)
-// 按字节成对解出两个半字节,消除逐样本的取模/除法
-inline void decode(const uint8_t *in, int16_t *pcm) {
+// 解码到步长为 STRIDE 的交错缓冲:
+//   STRIDE=1 -> 单声道 PCM(320 样本)
+//   STRIDE=2 -> 立体声交错(每样本写左右两槽,省去解码后的二次拷贝)
+// 算法只有一份,保证与经典版/Android 逐位一致。
+template <int STRIDE>
+inline void decodeStride(const uint8_t *in, int16_t *out) {
     int32_t pred = (int16_t)(in[0] | ((uint16_t)in[1] << 8));
     int32_t idx = in[2];
     if (idx > 88) idx = 88;
     int o = 0;
-    for (int p = 0; p < (int)FRAME_SAMPLES / 2; p++) {
+    for (int p = 0; p < (int)SAMPLES_PER_FRAME / 2; p++) {
         uint8_t b = in[4 + p];
         for (int half = 0; half < 2; half++) {
             uint8_t nib = (half == 0) ? (b >> 4) : (b & 0x0F);
@@ -92,10 +95,20 @@ inline void decode(const uint8_t *in, int16_t *pcm) {
             idx += indexTab[nib];
             if (idx < 0) idx = 0;
             if (idx > 88) idx = 88;
-            pcm[o++] = (int16_t)pred;
+            int16_t v = (int16_t)pred;
+            out[o] = v;
+            if (STRIDE > 1) out[o + 1] = v;
+            o += STRIDE;
         }
     }
 }
-#endif  // USE_ADPCM
+
+inline void decode(const uint8_t *in, int16_t *pcm) {
+    decodeStride<1>(in, pcm);
+}
+
+inline void decodeStereo(const uint8_t *in, int16_t *stereo) {
+    decodeStride<2>(in, stereo);
+}
 
 }  // namespace adpcm

@@ -769,7 +769,6 @@ class TalkService : Service() {
 
         recordThread = Thread {
             val shortBuf = ShortArray(FRAME_SAMPLES)
-            val pcmBytes = ByteArray(FRAME_BYTES)
             val adpcmOut = ByteArray(Adpcm.ADPCM_BYTES)
             // 电平上报节流:50 帧/秒全报会让 UI 线程反复重绘,每 5 帧(~100ms)报一次就够
             var levelTick = 0
@@ -789,19 +788,11 @@ class TalkService : Service() {
                     levelTick = 0
                     peak = 0
                 }
+                // 只上行整帧 ADPCM(164 字节);不足一帧的残帧直接丢弃,
+                // 不再回退裸 PCM,与固件/服务器协议保持一致
                 if (n == FRAME_SAMPLES) {
-                    // M3:IMA ADPCM 压缩后上行(164 字节),服务器原样转发
                     Adpcm.encode(shortBuf, encState, adpcmOut)
                     ws?.send(adpcmOut.toByteString())
-                } else {
-                    // 采样数不足一帧(罕见):按 PCM 兜底发送
-                    var j = 0
-                    for (i in 0 until n) {
-                        val v = shortBuf[i]
-                        pcmBytes[j++] = (v.toInt() and 0xFF).toByte()
-                        pcmBytes[j++] = ((v.toInt() shr 8) and 0xFF).toByte()
-                    }
-                    ws?.send(pcmBytes.toByteString(0, n * 2))
                 }
             }
             try {
@@ -981,24 +972,16 @@ class TalkService : Service() {
                     }
                     continue
                 }
-                val pcm: ByteArray? = when (chunk.size) {
-                    // 按帧长自动识别:M3 = ADPCM,旧客户端 = 裸 PCM
-                    Adpcm.ADPCM_BYTES -> {
-                        Adpcm.decode(chunk, decodeOut)
-                        for (i in 0 until Adpcm.FRAME_SAMPLES) {
-                            val v = decodeOut[i].toInt()
-                            decodedBytes[2 * i] = (v and 0xFF).toByte()
-                            decodedBytes[2 * i + 1] = ((v shr 8) and 0xFF).toByte()
-                        }
-                        decodedBytes
-                    }
-                    Adpcm.FRAME_BYTES -> chunk
-                    else -> null
+                // 仅接受整帧 ADPCM(164 字节),其余帧长直接丢弃
+                if (chunk.size != Adpcm.ADPCM_BYTES) continue
+                Adpcm.decode(chunk, decodeOut)
+                for (i in 0 until Adpcm.FRAME_SAMPLES) {
+                    val v = decodeOut[i].toInt()
+                    decodedBytes[2 * i] = (v and 0xFF).toByte()
+                    decodedBytes[2 * i + 1] = ((v shr 8) and 0xFF).toByte()
                 }
-                if (pcm != null) {
-                    applyGain(pcm)
-                    t.write(pcm, 0, pcm.size)
-                }
+                applyGain(decodedBytes)
+                t.write(decodedBytes, 0, decodedBytes.size)
             }
         }.also { it.start() }
     }

@@ -338,10 +338,8 @@ static int16_t pcmFrame[adpcm::SAMPLES_PER_FRAME];
 static int32_t dcPrevIn = 0;
 static int32_t dcPrevOut = 0;
 #define DC_BLOCK_SHIFT 9   // alpha = 1 - 1/512,fc ≈ 5Hz
-#if USE_ADPCM
 static uint8_t adpcmFrame[adpcm::ADPCM_FRAME_BYTES];
 static adpcm::Encoder enc;
-#endif
 static bool i2sUp = false;
 
 // 全双工安装:一次装好,收发都在 I2S_NUM_0 上并行
@@ -408,19 +406,9 @@ static void speakerFeed() {
     size_t n = ringPop(playBuf, sizeof(playBuf));
     if (n == 0) return;
     size_t frames = adpcm::SAMPLES_PER_FRAME;
-    if (n == adpcm::ADPCM_FRAME_BYTES) {
-        // ADPCM 直接解码进立体声交错缓冲:省掉 playPcm 中转数组与 320 次双槽复制
-        adpcm::decodeStereo(playBuf, playStereo);
-    } else if (n == adpcm::PCM_FRAME_BYTES) {
-        // 裸 PCM(兼容旧客户端):单声道样本复制到左右两槽,规避声道映射不确定性
-        for (size_t i = 0; i < frames; i++) {
-            int16_t v = (int16_t)(playBuf[2 * i] | ((uint16_t)playBuf[2 * i + 1] << 8));
-            playStereo[2 * i] = v;
-            playStereo[2 * i + 1] = v;
-        }
-    } else {
-        return;  // 未知帧长,丢弃
-    }
+    if (n != adpcm::ADPCM_FRAME_BYTES) return;  // 仅接受 ADPCM 帧,其余丢弃
+    // ADPCM 直接解码进立体声交错缓冲:省掉 playPcm 中转数组与 320 次双槽复制
+    adpcm::decodeStereo(playBuf, playStereo);
     size_t written = 0;
     i2s_write(I2S_NUM_0, playStereo, frames * 2 * sizeof(int16_t), &written, portMAX_DELAY);
 }
@@ -1140,12 +1128,8 @@ void loop() {
         // 轻度平滑:下降时慢一点(避免数字跳动),上升立即跟随
         micLevel = (lv > micLevel) ? lv : (micLevel * 3 + lv) / 4;
         if (wsOk && n > 0) {
-#if USE_ADPCM
             size_t m = enc.encode(pcmFrame, adpcmFrame);
             ws.sendBIN(adpcmFrame, m);
-#else
-            ws.sendBIN((uint8_t *)pcmFrame, n);
-#endif
         }
     } else {
         // 空闲时给播放留时间片(读一帧约 20ms,天然限速)

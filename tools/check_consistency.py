@@ -85,12 +85,11 @@ check(
     "android: FRAME_SAMPLES 不是 320",
 )
 
-# 经典固件的帧长由 config.h 推导,检查推导式存在
-c_cls = read(ROOT / "firmware" / "src" / "adpcm.h")
+# 两端共用同一份 adpcm.h:经典固件副本必须与 S3 版逐字节一致
 check(
-    "4 + FRAME_SAMPLES / 2" in c_cls,
-    "firmware: ADPCM 帧长由 FRAME_SAMPLES 推导",
-    "firmware: ADPCM 帧长推导式被改动",
+    read(ROOT / "firmware" / "src" / "adpcm.h") == c_s3,
+    "firmware 与 firmware-s3 的 adpcm.h 逐字节一致",
+    "firmware 与 firmware-s3 的 adpcm.h 不一致,请同步",
 )
 
 # ---------------------------------------------------------------- 3. 步长表/索引表一致
