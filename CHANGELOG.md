@@ -25,6 +25,8 @@
 - **经典版播放路径**：`adpcm::decode()` 后直接 `i2s_write(playPcm)`，去掉一次 640B `memcpy`
 - 改动文件：`firmware/src/adpcm.h`、`firmware-s3/src/adpcm.h`、`firmware-s3/src/main.cpp`、`firmware/src/main.cpp`、`android/.../Adpcm.kt`
 - Android 版全程基本类型局部变量，无对象分配、无闭包、零 GC
+- **ADPCM 头文件合并**：`firmware/src/adpcm.h` 与 `firmware-s3/src/adpcm.h` 改为逐字节一致的同一份实现（含 `decodeStride<>`），`tools/check_consistency.py` 增加一致性断言
+- **移除 `USE_ADPCM` 开关**：ADPCM 固定启用，删除两端 `main.cpp` 与 `config.h(.example)` 中的守卫及裸 PCM 分支（接收端仍只接受 164 字节整帧）
 
 ### 三、S3 空闲绘制与安卓播放线程 / 音效
 
